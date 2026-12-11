@@ -69,14 +69,8 @@
 
 ## GitHub に上げて APK を作る（最初の1回）
 
-1. git up でこの zip の中身を上げ、新しいリポジトリ `MercolleDroid` を作る
-2. リポジトリの画面で `.github/workflows/build.yml` があるか見る
-   - **ある**：上げた時点で自動ビルドが始まっています（「Actions」タブ）。3. へ
-   - **無い**（git up は `.github` フォルダを上げられない事があります）：
-     1. 「Add file」→「Create new file」
-     2. ファイル名の欄に `.github/workflows/build.yml` と入力
-     3. このリポジトリの `docs/build.yml` を開き、中身を全部コピーして貼り付け →「Commit changes」
-     4. このコミットで自動ビルドが始まります
+1. git up でこの zip の中身を上げ、新しいリポジトリ `MercolleDroid` を作る（zip の直下に `.github/workflows/build.yml` が入っています）
+2. 上げた時点で自動ビルドが始まります（「Actions」タブ）
 3. 数分で緑のチェックになり、「Releases」に `v1.0.0` と `MercolleDroid-v1.0.0.apk` ができます
    - 赤い × の時は、その実行を開いて赤い所のログを全部コピーし、Muse に渡してください
 
