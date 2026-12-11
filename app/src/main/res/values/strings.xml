@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">メルコレドロイド</string>
+    <string name="a11y_description">メルコレドロイドが撮影中に画面をゆっくりスクロールし、止めるボタンを出すために使います。画面の内容は読み取りません。</string>
+</resources>

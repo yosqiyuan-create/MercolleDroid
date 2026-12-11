@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 赤い丸にカメラ、レンズの中に下向き矢印。左上に白い帯（メルコレの画面） -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp"
+    android:height="48dp"
+    android:viewportWidth="48"
+    android:viewportHeight="48">
+    <path android:fillColor="#C62828" android:pathData="M24,0a24,24 0,1 0,0.01 0z" />
+    <path android:fillColor="#FFFFFF" android:pathData="M12,15h6l2,-3h8l2,3h6a2,2 0,0 1,2 2v14a2,2 0,0 1,-2 2h-24a2,2 0,0 1,-2 -2v-14a2,2 0,0 1,2 -2z" />
+    <path android:fillColor="#C62828" android:pathData="M24,17a7,7 0,1 0,0.01 0z" />
+    <path android:fillColor="#FFFFFF" android:pathData="M22.6,19.5h2.8v3.5h2.4l-3.8,4.2l-3.8,-4.2h2.4z" />
+    <path android:fillColor="#FFFFFF" android:pathData="M15,37h18v2.5h-18z" />
+</vector>

@@ -1,0 +1,616 @@
+package jp.urushihara.mercolledroid
+
+import android.Manifest
+import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.media.projection.MediaProjectionConfig
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.DocumentsContract
+import android.provider.Settings
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowInsets
+import android.webkit.JavascriptInterface
+import android.webkit.ServiceWorkerClient
+import android.webkit.ServiceWorkerController
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import org.json.JSONArray
+import java.io.ByteArrayInputStream
+
+/**
+ * 画面：上に細い帯（アプリ名・版・撮影開始／止める・撮った枚数・ユーザー補助オフの時だけ設定ボタン）、
+ * その下はメルコレのウェブ画面（WebView）。説明文は置かない（説明は README）。
+ */
+class MainActivity : Activity() {
+
+    private lateinit var web: WebView
+    private lateinit var startBtn: Button
+    private lateinit var stopBtn: Button
+    private lateinit var statusView: TextView
+    private lateinit var a11yRow: LinearLayout
+    private lateinit var errorBox: LinearLayout
+    private lateinit var errorText: TextView
+
+    private var pendingStart = false
+    private var shownError: String? = null
+
+    private var fileCallback: ValueCallback<Array<Uri>>? = null
+
+    // メルコレへ写真を渡す仕組み
+    private var pageReady = false
+    private var importing = false
+    @Volatile private var servedShots: List<ShotHandoff.Shot> = emptyList()
+
+    private val downloads = Downloads(this)
+
+    private val listener: () -> Unit = { render(); maybeImport() }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(buildUi())
+        App.takeCrash(this)?.let { shownError = it }
+        setUpWeb()
+        if (savedInstanceState == null || web.restoreState(savedInstanceState) == null) web.loadUrl(MERCOLLE_URL)
+        // Android 9 以下：写真と書き出したデータを保存する許可を最初に1回だけもらう
+        if (Build.VERSION.SDK_INT < 29 &&
+            checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), REQ_STORAGE_FIRST)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        web.saveState(outState)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        web.onResume()
+        CaptureState.addListener(listener)
+        render()
+        maybeImport()
+    }
+
+    override fun onPause() {
+        CaptureState.removeListener(listener)
+        web.onPause()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        try { web.destroy() } catch (_: Throwable) {}
+        super.onDestroy()
+    }
+
+    @Deprecated("戻るボタン")
+    override fun onBackPressed() {
+        if (web.canGoBack()) web.goBack() else @Suppress("DEPRECATION") super.onBackPressed()
+    }
+
+    // ---------- 画面 ----------
+    private fun dp(v: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics).toInt()
+
+    private fun barButton(text: String, color: Int) = Button(this).apply {
+        this.text = text
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+        setTextColor(Color.WHITE)
+        isAllCaps = false
+        minHeight = 0
+        minimumHeight = 0
+        background = GradientDrawable().apply { cornerRadius = dp(10f).toFloat(); setColor(color) }
+        setPadding(dp(18f), dp(8f), dp(18f), dp(8f))
+    }
+
+    private fun smallButton(text: String) = Button(this).apply {
+        this.text = text
+        isAllCaps = false
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+    }
+
+    private fun buildUi(): View {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.WHITE)
+        }
+
+        // 上の帯
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12f), dp(6f), dp(10f), dp(6f))
+            setBackgroundColor(Color.rgb(250, 250, 250))
+        }
+        bar.addView(TextView(this).apply {
+            text = getString(R.string.app_name)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.rgb(33, 33, 33))
+        })
+        bar.addView(TextView(this).apply {
+            text = " by Urushihara v${BuildConfig.VERSION_NAME}"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.rgb(117, 117, 117))
+        })
+        bar.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        statusView = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextColor(Color.rgb(33, 33, 33))
+            setPadding(0, 0, dp(10f), 0)
+        }
+        bar.addView(statusView)
+        startBtn = barButton("撮影開始", Color.rgb(198, 40, 40)).apply { setOnClickListener { onStartPressed() } }
+        bar.addView(startBtn)
+        stopBtn = barButton("止める", Color.rgb(97, 97, 97)).apply {
+            setOnClickListener {
+                startService(Intent(this@MainActivity, CaptureService::class.java).setAction(CaptureService.ACTION_STOP))
+            }
+        }
+        bar.addView(stopBtn)
+        root.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        // ユーザー補助がオフの時だけ
+        a11yRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12f), 0, dp(10f), dp(4f))
+            setBackgroundColor(Color.rgb(250, 250, 250))
+        }
+        a11yRow.addView(TextView(this).apply {
+            text = "ユーザー補助：オフ  "
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTextColor(Color.rgb(198, 40, 40))
+        })
+        a11yRow.addView(smallButton("設定を開く").apply { setOnClickListener { openA11ySettings() } })
+        root.addView(a11yRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        // エラー（全文＋コピー）
+        errorBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
+            background = GradientDrawable().apply {
+                setColor(Color.rgb(255, 235, 238))
+                setStroke(dp(1f), Color.rgb(239, 154, 154))
+            }
+        }
+        val errHead = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        errHead.addView(TextView(this).apply {
+            text = "エラー"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.rgb(183, 28, 28))
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        errHead.addView(smallButton("全文をコピー").apply { setOnClickListener { copyError() } })
+        errHead.addView(smallButton("閉じる").apply { setOnClickListener { shownError = null; render() } })
+        errorBox.addView(errHead)
+        errorText = TextView(this).apply {
+            setTextIsSelectable(true)
+            typeface = Typeface.MONOSPACE
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.rgb(33, 33, 33))
+        }
+        errorBox.addView(ScrollView(this).apply { addView(errorText) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(200f)))
+        root.addView(errorBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        // メルコレ
+        web = WebView(this)
+        root.addView(web, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        // Android 15 以降は画面の端まで描く決まりなので、時計の帯・ナビゲーションバー・キーボードの分を空ける
+        if (Build.VERSION.SDK_INT >= 35) {
+            root.setOnApplyWindowInsetsListener { v, insets ->
+                val b = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime() or WindowInsets.Type.displayCutout())
+                v.setPadding(b.left, b.top, b.right, b.bottom)
+                WindowInsets.CONSUMED
+            }
+        }
+        return root
+    }
+
+    private fun render() {
+        val st = CaptureState
+        val active = st.isActive
+        startBtn.visibility = if (active) View.GONE else View.VISIBLE
+        stopBtn.visibility = if (active) View.VISIBLE else View.GONE
+
+        val phase = when (st.phase) {
+            CaptureState.Phase.IDLE -> ""
+            CaptureState.Phase.STARTING -> "準備中"
+            CaptureState.Phase.RUNNING -> "撮影中"
+            CaptureState.Phase.DONE -> "終わりまで撮りました"
+            CaptureState.Phase.STOPPED -> "止めました"
+            CaptureState.Phase.ERROR -> "止まりました"
+        }
+        statusView.text = if (phase.isEmpty()) "" else "${st.count}枚　$phase"
+        statusView.visibility = if (phase.isEmpty()) View.GONE else View.VISIBLE
+
+        a11yRow.visibility = if (ScrollService.isEnabled(this)) View.GONE else View.VISIBLE
+
+        st.error?.let { if (it != shownError && st.phase == CaptureState.Phase.ERROR) shownError = it }
+        val err = shownError
+        errorBox.visibility = if (err == null) View.GONE else View.VISIBLE
+        errorText.text = err ?: ""
+    }
+
+    private fun copyError() {
+        val text = shownError ?: return
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("MercolleDroid error", text))
+        Toast.makeText(this, "コピーしました", Toast.LENGTH_SHORT).show()
+    }
+
+    fun showErrorText(text: String) {
+        runOnUiThread {
+            shownError = text
+            render()
+        }
+    }
+
+    fun showError(e: Throwable, title: String) = showErrorText(App.fullText(e, title))
+
+    private fun openA11ySettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        } catch (e: Throwable) {
+            showError(e, "ユーザー補助の設定を開けませんでした")
+        }
+    }
+
+    // ---------- メルコレ（WebView） ----------
+    private fun setUpWeb() {
+        WebView.setWebContentsDebuggingEnabled(false)
+        web.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true          // localStorage（メルコレの設定の保存）
+            @Suppress("DEPRECATION")
+            databaseEnabled = true
+            allowFileAccess = false
+            allowContentAccess = true
+            mediaPlaybackRequiresUserGesture = false  // 動画の取り込みで動画を読むため
+            cacheMode = WebSettings.LOAD_DEFAULT
+            loadWithOverviewMode = true
+            useWideViewPort = true
+            setSupportMultipleWindows(false)  // 別窓のリンクは shouldOverrideUrlLoading で外へ出す
+            javaScriptCanOpenWindowsAutomatically = false
+        }
+        web.addJavascriptInterface(Bridge(), "MercolleDroid")
+
+        web.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val url = request.url
+                if (isMercolle(url)) return false
+                // メルカリ等の検索ボタン：このアプリでは開かず、フリマアプリ／ブラウザに渡す（このアプリはフリマへ通信しない）
+                openOutside(url)
+                return true
+            }
+
+            override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+                pageReady = false
+                importing = false  // 渡している途中で読み直された時は、読み込み後にもう一度渡す
+            }
+
+            override fun onPageFinished(view: WebView, url: String?) {
+                if (url != null && isMercolle(Uri.parse(url))) {
+                    view.evaluateJavascript(Downloads.SHIM_JS, null)
+                    pageReady = true
+                    maybeImport()
+                }
+            }
+
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
+                serveShot(request.url.toString())
+
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                if (!request.isForMainFrame) return
+                showErrorText(App.fullText(
+                    RuntimeException("${error.description}（コード ${error.errorCode}）\n${request.url}"),
+                    "メルコレの画面を読み込めませんでした"
+                ))
+            }
+
+            override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+                App.saveCrash(this@MainActivity, App.fullText(
+                    RuntimeException("WebView の表示処理が止まりました（didCrash=${detail.didCrash()}）"),
+                    "メルコレの画面が止まりました"
+                ))
+                recreate()
+                return true
+            }
+        }
+
+        // メルコレの Service Worker を通る読み込みも、写真の受け渡しに使う
+        try {
+            ServiceWorkerController.getInstance().setServiceWorkerClient(object : ServiceWorkerClient() {
+                override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? =
+                    serveShot(request.url.toString())
+            })
+        } catch (_: Throwable) {
+        }
+
+        web.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(view: WebView, callback: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
+                fileCallback?.onReceiveValue(null)
+                fileCallback = callback
+                return try {
+                    @Suppress("DEPRECATION")
+                    startActivityForResult(fileIntent(params), REQ_FILE)
+                    true
+                } catch (e: ActivityNotFoundException) {
+                    try {
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(params.createIntent(), REQ_FILE)
+                        true
+                    } catch (e2: Throwable) {
+                        fileCallback = null
+                        showError(e2, "ファイルを選ぶ画面を開けませんでした")
+                        false
+                    }
+                }
+            }
+        }
+
+        // a タグ以外のダウンロード（念のため）：ブラウザに渡す
+        web.setDownloadListener { url, _, _, _, _ ->
+            if (url.startsWith("http")) openOutside(Uri.parse(url))
+        }
+    }
+
+    private fun isMercolle(u: Uri): Boolean =
+        u.scheme == "https" && u.host == MERCOLLE_HOST && (u.path ?: "").startsWith(MERCOLLE_PATH)
+
+    private fun openOutside(u: Uri) {
+        try {
+            val i = if (u.scheme == "intent") Intent.parseUri(u.toString(), Intent.URI_INTENT_SCHEME)
+            else Intent(Intent.ACTION_VIEW, u)
+            i.addCategory(Intent.CATEGORY_BROWSABLE)
+            i.component = null
+            i.selector = null
+            startActivity(i)
+        } catch (e: Throwable) {
+            showError(e, "開けませんでした: $u")
+        }
+    }
+
+    private fun fileIntent(params: WebChromeClient.FileChooserParams): Intent {
+        val accept = params.acceptTypes.joinToString(",").lowercase()
+        val multi = params.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
+        val i = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+        when {
+            accept.contains("image") -> {
+                i.type = "image/*"
+                // 撮った写真の保存先（Pictures/MercolleDroid）を最初に開く
+                i.putExtra(
+                    DocumentsContract.EXTRA_INITIAL_URI,
+                    DocumentsContract.buildDocumentUri(
+                        "com.android.externalstorage.documents",
+                        "primary:${ShotSaver.folderLabel()}"
+                    )
+                )
+            }
+            accept.contains("video") -> i.type = "video/*"
+            else -> i.type = "*/*"   // データの読み込み（.json）は種類の判定が端末ごとに違うので全部見せる
+        }
+        if (multi) i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        return i
+    }
+
+    // ---------- 撮った写真をメルコレへ渡す ----------
+    /**
+     * 撮影が終わってこの画面に戻ったら、撮った写真をメルコレの「写真を選ぶ」に入れたのと同じ形で渡す。
+     * 写真はこのアプリの中だけの URL（https://yosqiyuan-create.github.io/mercolle/__droid__/shot/番号）で
+     * WebView に出し（ネットには出ない）、メルコレ側の JavaScript で File にして photoInput に入れる。
+     */
+    private fun maybeImport() {
+        if (!pageReady || importing || CaptureState.isActive) return
+        val shots = ShotHandoff.list(this)
+        if (shots.isEmpty()) return
+        importing = true
+        servedShots = shots
+        val names = JSONArray().also { a -> shots.forEach { a.put(it.name) } }
+        web.evaluateJavascript(importJs(shots.size, names.toString()), null)
+    }
+
+    private fun serveShot(url: String): WebResourceResponse? {
+        if (!url.startsWith(SHOT_PREFIX)) return null
+        val idx = url.removePrefix(SHOT_PREFIX).substringBefore('?').toIntOrNull()
+        val shot = idx?.let { servedShots.getOrNull(it) }
+        val headers = mapOf("Cache-Control" to "no-store")
+        if (shot == null) {
+            return WebResourceResponse("text/plain", "utf-8", 404, "Not Found", headers, ByteArrayInputStream(ByteArray(0)))
+        }
+        return try {
+            val ins = contentResolver.openInputStream(shot.uri) ?: throw IllegalStateException("開けません: ${shot.uri}")
+            WebResourceResponse("image/png", null, 200, "OK", headers, ins)
+        } catch (e: Throwable) {
+            val msg = App.fullText(e, "写真を読めませんでした").toByteArray()
+            WebResourceResponse("text/plain", "utf-8", 500, "Error", headers, ByteArrayInputStream(msg))
+        }
+    }
+
+    inner class Bridge {
+        @JavascriptInterface
+        fun importDone(n: Int) {
+            runOnUiThread {
+                ShotHandoff.clear(this@MainActivity)
+                importing = false
+            }
+        }
+
+        @JavascriptInterface
+        fun importFailed(text: String) {
+            runOnUiThread {
+                // 失敗した写真は Pictures/MercolleDroid に残っているので、「写真を選ぶ」から選べる
+                ShotHandoff.clear(this@MainActivity)
+                importing = false
+                showErrorText(App.fullText(RuntimeException(text), "撮った写真をメルコレに渡せませんでした（写真は ${ShotSaver.folderLabel()} にあります）"))
+            }
+        }
+
+        @JavascriptInterface
+        fun dlBegin(name: String, mime: String): String = downloads.begin(name, mime)
+
+        @JavascriptInterface
+        fun dlChunk(id: String, base64: String) = downloads.chunk(id, base64)
+
+        @JavascriptInterface
+        fun dlEnd(id: String) {
+            val where = downloads.end(id)
+            runOnUiThread { Toast.makeText(this@MainActivity, "保存しました：$where", Toast.LENGTH_LONG).show() }
+        }
+
+        @JavascriptInterface
+        fun dlFail(text: String) {
+            downloads.abortAll()
+            showErrorText(App.fullText(RuntimeException(text), "データを書き出せませんでした"))
+        }
+    }
+
+    // ---------- 撮影開始 ----------
+    private fun onStartPressed() {
+        try {
+            if (CaptureState.isActive) return
+            if (!ScrollService.isEnabled(this) || ScrollService.instance == null) {
+                openA11ySettings()
+                return
+            }
+            if (Build.VERSION.SDK_INT < 29 &&
+                checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+            ) {
+                pendingStart = true
+                requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), REQ_STORAGE)
+                return
+            }
+            askScreenCapture()
+        } catch (e: Throwable) {
+            showError(e, "撮影を始められませんでした")
+        }
+    }
+
+    private fun askScreenCapture() {
+        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        // Android 14 以降は「画面全体」を撮る形で許可を求める（1つのアプリだけの共有にしない）
+        val intent = if (Build.VERSION.SDK_INT >= 34) {
+            mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+        } else {
+            mpm.createScreenCaptureIntent()
+        }
+        @Suppress("DEPRECATION")
+        startActivityForResult(intent, REQ_CAPTURE)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_STORAGE && pendingStart) {
+            pendingStart = false
+            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+                try { askScreenCapture() } catch (e: Throwable) { showError(e, "撮影を始められませんでした") }
+            } else {
+                showError(SecurityException("写真の保存（ストレージ）が許可されませんでした"), "撮影を始められませんでした")
+            }
+        }
+    }
+
+    @Deprecated("Activity の結果受け取り")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_FILE) {
+            val cb = fileCallback
+            fileCallback = null
+            if (cb == null) return
+            if (resultCode != RESULT_OK || data == null) { cb.onReceiveValue(null); return }
+            val uris = mutableListOf<Uri>()
+            val clip = data.clipData
+            if (clip != null) for (k in 0 until clip.itemCount) clip.getItemAt(k).uri?.let { uris += it }
+            if (uris.isEmpty()) data.data?.let { uris += it }
+            cb.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
+            return
+        }
+        if (requestCode != REQ_CAPTURE) return
+        if (resultCode != RESULT_OK || data == null) return  // 許可画面でキャンセル：何もしない
+        try {
+            shownError = null
+            CaptureState.starting(ShotSaver.folderLabel())
+            val svc = Intent(this, CaptureService::class.java)
+                .putExtra(CaptureService.EXTRA_RESULT_CODE, resultCode)
+                .putExtra(CaptureService.EXTRA_DATA, data)
+            startForegroundService(svc)
+            // フリマの画面に戻す（撮影は戻った画面で進む）
+            moveTaskToBack(true)
+        } catch (e: Throwable) {
+            CaptureState.failed(App.fullText(e, "撮影を始められませんでした"))
+            showError(e, "撮影を始められませんでした")
+        }
+    }
+
+    companion object {
+        const val MERCOLLE_HOST = "yosqiyuan-create.github.io"
+        const val MERCOLLE_PATH = "/mercolle"
+        const val MERCOLLE_URL = "https://$MERCOLLE_HOST$MERCOLLE_PATH/"
+        const val SHOT_PREFIX = "${MERCOLLE_URL}__droid__/shot/"
+
+        private const val REQ_CAPTURE = 1
+        private const val REQ_STORAGE = 2
+        private const val REQ_FILE = 3
+        private const val REQ_STORAGE_FIRST = 4
+
+        private fun importJs(n: Int, namesJson: String): String = """
+            (function (n, names) {
+              var B = ${JSONArray().put(SHOT_PREFIX).toString().removePrefix("[").removeSuffix("]")};
+              var wait = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
+              (async function () {
+                try {
+                  var inp = null;
+                  for (var t = 0; t < 200; t++) {
+                    inp = document.getElementById('photoInput');
+                    if (inp && window.__mercolle) break;
+                    await wait(100);
+                  }
+                  if (!inp) throw new Error('メルコレの写真の入れ口（photoInput）が見つかりません');
+                  var base = Date.now() - n * 1000;
+                  var dt = new DataTransfer();
+                  for (var i = 0; i < n; i++) {
+                    var r = await fetch(B + i + '?t=' + Date.now(), { cache: 'no-store' });
+                    if (!r.ok) throw new Error((i + 1) + '枚目の写真を読めません（' + r.status + '）\n' + (await r.text()));
+                    var b = await r.blob();
+                    dt.items.add(new File([b], names[i], { type: 'image/png', lastModified: base + i * 1000 }));
+                  }
+                  var tab = document.querySelector('button[data-tab="import"]');
+                  if (tab) tab.click();
+                  inp.files = dt.files;
+                  inp.dispatchEvent(new Event('change', { bubbles: true }));
+                  MercolleDroid.importDone(n);
+                } catch (e) {
+                  MercolleDroid.importFailed(String((e && e.stack) || e));
+                }
+              })();
+            })($n, $namesJson);
+        """.trimIndent()
+    }
+}
