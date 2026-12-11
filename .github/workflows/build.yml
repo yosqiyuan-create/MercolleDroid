@@ -1,0 +1,73 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      # 署名はリポジトリに入れてある固定キー（signing/mercolledroid.keystore）。Secrets の登録は要らない
+      - name: Build release APK
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleRelease
+
+      - name: Name the APK
+        id: apk
+        run: |
+          VERSION=$(grep -oP 'val appVersionName = "\K[^"]+' app/build.gradle.kts)
+          SRC=$(ls app/build/outputs/apk/release/*.apk | head -1)
+          OUT="MercolleDroid-v${VERSION}.apk"
+          cp "$SRC" "$OUT"
+          echo "file=$OUT" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          ls -la "$OUT"
+
+      # 毎回同じキーで署名されているかを指紋で確かめる（違うと上書きインストールできず、メルコレのデータが消えるため）
+      - name: Verify signature
+        run: |
+          EXPECTED="3B:B2:2F:B5:5B:5B:67:9D:C3:78:CA:3A:D7:4E:4E:21:3F:6E:54:C6:98:18:23:7F:6D:4F:23:40:F1:5D:4A:34"
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          ACTUAL=$("$APKSIGNER" verify --print-certs "${{ steps.apk.outputs.file }}" | grep -oP 'SHA-256 digest: \K[0-9a-f]+' | head -1 | tr 'a-f' 'A-F')
+          EXP=$(echo "$EXPECTED" | tr -d ':')
+          echo "expected: $EXP"
+          echo "actual:   $ACTUAL"
+          if [ "$ACTUAL" != "$EXP" ]; then
+            echo "::error::署名キーの指紋が違います。signing/mercolledroid.keystore が差し替わっていないか確かめてください。"
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MercolleDroid-apk
+          path: ${{ steps.apk.outputs.file }}
+
+      # その版のリリースが無ければ作り、あれば APK を差し替える
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${{ steps.apk.outputs.version }}"
+          FILE="${{ steps.apk.outputs.file }}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$FILE" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "$FILE" \
+              --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "MercolleDroid $TAG" --notes-file RELEASE_NOTES.md --latest
+          fi
