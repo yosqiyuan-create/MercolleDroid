@@ -70,6 +70,11 @@ class MainActivity : Activity() {
 
     private val listener: () -> Unit = { render(); maybeImport() }
 
+    // 「更新」ボタン
+    private lateinit var updateBtn: Button
+    private var updateNote: String? = null
+    private var pendingRelease: Updater.Release? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(buildUi())
@@ -91,6 +96,12 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        current = this
+        showCrashIfAny()
+        // 「提供元不明のアプリ」の許可をもらいに設定へ行って戻ってきた時は、続きから
+        pendingRelease?.let { r ->
+            if (canInstall()) { pendingRelease = null; startDownload(r) }
+        }
         web.onResume()
         CaptureState.addListener(listener)
         ScrollService.instance?.ownAppShown()
@@ -99,6 +110,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        if (current === this) current = null
         CaptureState.removeListener(listener)
         web.onPause()
         super.onPause()
@@ -157,6 +169,26 @@ class MainActivity : Activity() {
             text = " by Urushihara v${BuildConfig.VERSION_NAME}"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(Color.rgb(117, 117, 117))
+        })
+        updateBtn = Button(this).apply {
+            text = "更新"
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextColor(Color.rgb(55, 71, 79))
+            minHeight = 0
+            minimumHeight = 0
+            minWidth = 0
+            minimumWidth = 0
+            background = GradientDrawable().apply {
+                cornerRadius = dp(8f).toFloat()
+                setColor(Color.WHITE)
+                setStroke(dp(1f), Color.rgb(176, 190, 197))
+            }
+            setPadding(dp(12f), dp(4f), dp(12f), dp(4f))
+            setOnClickListener { onUpdatePressed() }
+        }
+        bar.addView(updateBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            leftMargin = dp(10f)
         })
         bar.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
         statusView = TextView(this).apply {
@@ -248,8 +280,10 @@ class MainActivity : Activity() {
             CaptureState.Phase.STOPPED -> "止めました"
             CaptureState.Phase.ERROR -> "止まりました"
         }
-        statusView.text = if (phase.isEmpty()) "" else "${st.count}枚　$phase"
-        statusView.visibility = if (phase.isEmpty()) View.GONE else View.VISIBLE
+        val text = if (phase.isNotEmpty() && (active || updateNote == null)) "${st.count}枚　$phase" else (updateNote ?: "")
+        statusView.text = text
+        statusView.visibility = if (text.isEmpty()) View.GONE else View.VISIBLE
+        updateBtn.isEnabled = !Updater.busy && !active
 
         a11yRow.visibility = if (ScrollService.isEnabled(this)) View.GONE else View.VISIBLE
 
@@ -274,6 +308,66 @@ class MainActivity : Activity() {
     }
 
     fun showError(e: Throwable, title: String) = showErrorText(App.fullText(e, title))
+
+    fun showCrashIfAny() {
+        App.takeCrash(this)?.let { showErrorText(it) }
+    }
+
+    // ---------- 「更新」（このアプリ自体の新しい版） ----------
+    private fun setUpdateNote(s: String?) {
+        updateNote = s
+        render()
+    }
+
+    private fun onUpdatePressed() {
+        if (Updater.busy) return
+        setUpdateNote("確認中")
+        updateBtn.isEnabled = false
+        Thread({
+            try {
+                val r = Updater.fetchLatest()
+                runOnUiThread {
+                    if (Updater.isNewer(r.version, BuildConfig.VERSION_NAME)) {
+                        if (canInstall()) startDownload(r) else askInstallPermission(r)
+                    } else {
+                        setUpdateNote("最新版です")
+                        updateBtn.postDelayed({ if (updateNote == "最新版です") setUpdateNote(null) }, 6000)
+                    }
+                }
+            } catch (e: Throwable) {
+                runOnUiThread { setUpdateNote(null) }
+                showError(e, "更新の確認に失敗しました")
+            }
+        }, "mercolledroid-update").start()
+    }
+
+    private fun canInstall(): Boolean = packageManager.canRequestPackageInstalls()
+
+    private fun askInstallPermission(r: Updater.Release) {
+        pendingRelease = r
+        setUpdateNote("v${r.version} があります")
+        try {
+            startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+        } catch (e: Throwable) {
+            pendingRelease = null
+            showError(e, "「提供元不明のアプリ」の設定を開けませんでした")
+        }
+    }
+
+    private fun startDownload(r: Updater.Release) {
+        setUpdateNote("v${r.version} ダウンロード中")
+        Thread({
+            try {
+                Updater.downloadAndInstall(this, r) { p ->
+                    setUpdateNote(if (p >= 0) "v${r.version} ダウンロード中 $p%" else "v${r.version} ダウンロード中")
+                }
+                runOnUiThread { setUpdateNote(null) }
+            } catch (e: Throwable) {
+                runOnUiThread { setUpdateNote(null) }
+                showError(e, "更新のダウンロードに失敗しました")
+            }
+        }, "mercolledroid-download").start()
+    }
 
     private fun openA11ySettings() {
         try {
@@ -571,6 +665,8 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        @Volatile var current: MainActivity? = null
+
         const val MERCOLLE_HOST = "yosqiyuan-create.github.io"
         const val MERCOLLE_PATH = "/mercolle"
         const val MERCOLLE_URL = "https://$MERCOLLE_HOST$MERCOLLE_PATH/"
