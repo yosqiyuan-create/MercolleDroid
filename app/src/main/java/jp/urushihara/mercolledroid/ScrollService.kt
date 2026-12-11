@@ -15,6 +15,7 @@ import android.provider.Settings
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
@@ -22,12 +23,14 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 
 /**
- * ユーザー補助サービス。やる事は2つだけ：
+ * ユーザー補助サービス。やる事は3つだけ：
  *  1. 撮影中、画面をゆっくり上へスワイプする（本人が指で動かすのと同じ）
  *  2. 撮影中、浮動の「止める」ボタンを出す
- * 画面の中身は読まない。
+ *  3. 撮影していない時、他のアプリ（フリマ等）の画面に「戻る」浮動ボタンを出す（押すとこのアプリへ戻る）
+ * 画面の中身は読まない（どのアプリが前に出たかの名前だけを見る）。
  */
 class ScrollService : AccessibilityService() {
 
@@ -39,21 +42,31 @@ class ScrollService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        ignoredPackages = buildIgnoredPackages()
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
         removeOverlayNow()
+        removeBackButtonNow()
         instance = null
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
         removeOverlayNow()
+        removeBackButtonNow()
         instance = null
         super.onDestroy()
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+        val pkg = event.packageName?.toString() ?: return
+        // 通知の帯・キーボード等は「前のアプリ」が変わったとは見ない
+        if (pkg in ignoredPackages) return
+        otherAppInFront = pkg != packageName && pkg !in launcherPackages()
+        updateBackButton()
+    }
     override fun onInterrupt() {}
 
     // ---------- 画面の大きさ ----------
@@ -159,6 +172,7 @@ class ScrollService : AccessibilityService() {
             (getSystemService(Context.WINDOW_SERVICE) as WindowManager).addView(box, lp)
             overlay = box
             countView = count
+            removeBackButtonNow()
         }
     }
 
@@ -191,6 +205,137 @@ class ScrollService : AccessibilityService() {
         overlay = null
         countView = null
         onStop = null
+        updateBackButton()
+    }
+
+    // ---------- 「戻る」浮動ボタン（撮影していない時、他のアプリの画面に出す） ----------
+    private var backButton: View? = null
+    private var backParams: WindowManager.LayoutParams? = null
+    @Volatile private var otherAppInFront = false
+    private var ignoredPackages: Set<String> = emptySet()
+
+    private fun buildIgnoredPackages(): Set<String> {
+        val s = mutableSetOf("com.android.systemui")
+        try {
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+            imm.inputMethodList.forEach { s += it.packageName }
+        } catch (_: Throwable) {
+        }
+        return s
+    }
+
+    /** ホーム画面のアプリ（ここでは「戻る」を出さない） */
+    private fun launcherPackages(): Set<String> = try {
+        val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        @Suppress("DEPRECATION")
+        packageManager.queryIntentActivities(i, 0).map { it.activityInfo.packageName }.toSet()
+    } catch (_: Throwable) {
+        emptySet()
+    }
+
+    /** このアプリの画面が前に出た時（MainActivity から呼ぶ） */
+    fun ownAppShown() {
+        otherAppInFront = false
+        updateBackButton()
+    }
+
+    private fun updateBackButton() {
+        main.post {
+            val want = otherAppInFront && overlay == null && !CaptureState.isActive
+            if (want && backButton == null) addBackButton()
+            if (!want && backButton != null) removeBackButtonNow()
+        }
+    }
+
+    private fun addBackButton() {
+        val dp = { v: Float -> TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics).toInt() }
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val btn = TextView(this).apply {
+            text = "戻る"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            paint.isFakeBoldText = true
+            gravity = Gravity.CENTER
+            setPadding(dp(18f), dp(12f), dp(18f), dp(12f))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(18f).toFloat()
+                setColor(Color.argb(225, 55, 71, 79))
+            }
+            elevation = dp(6f).toFloat()
+        }
+        val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val (sw, sh) = screenSize()
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            // 右端から x、上から y（ドラッグで動かした位置を覚えておく）
+            gravity = Gravity.END or Gravity.TOP
+            x = prefs.getInt(KEY_BACK_X, dp(8f)).coerceIn(0, (sw - dp(72f)).coerceAtLeast(0))
+            y = prefs.getInt(KEY_BACK_Y, (sh * 0.62f).toInt()).coerceIn(0, (sh - dp(72f)).coerceAtLeast(0))
+        }
+
+        val slop = android.view.ViewConfiguration.get(this).scaledTouchSlop
+        var downX = 0f; var downY = 0f; var startX = 0; var startY = 0; var moved = false
+        btn.setOnTouchListener { v, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = e.rawX; downY = e.rawY; startX = lp.x; startY = lp.y; moved = false
+                    v.alpha = 0.7f
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = e.rawX - downX
+                    val dy = e.rawY - downY
+                    if (!moved && (abs(dx) > slop || abs(dy) > slop)) moved = true
+                    if (moved) {
+                        val (w, h) = screenSize()
+                        lp.x = (startX - dx.toInt()).coerceIn(0, (w - v.width).coerceAtLeast(0))
+                        lp.y = (startY + dy.toInt()).coerceIn(0, (h - v.height).coerceAtLeast(0))
+                        try { wm.updateViewLayout(v, lp) } catch (_: Throwable) {}
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    v.alpha = 1f
+                    if (moved) prefs.edit().putInt(KEY_BACK_X, lp.x).putInt(KEY_BACK_Y, lp.y).apply()
+                    else goBackToApp()
+                }
+                MotionEvent.ACTION_CANCEL -> v.alpha = 1f
+            }
+            true
+        }
+        try {
+            wm.addView(btn, lp)
+            backButton = btn
+            backParams = lp
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun removeBackButtonNow() {
+        val v = backButton ?: return
+        try {
+            (getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeView(v)
+        } catch (_: Throwable) {
+        }
+        backButton = null
+        backParams = null
+    }
+
+    /** 「戻る」：このアプリの最初の画面（メルコレの画面）を前に出す */
+    private fun goBackToApp() {
+        otherAppInFront = false
+        removeBackButtonNow()
+        try {
+            startActivity(
+                Intent(this, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            )
+        } catch (_: Throwable) {
+        }
     }
 
     /** 撮影が終わったら、このアプリの画面を前に出して結果を見せる */
@@ -207,6 +352,10 @@ class ScrollService : AccessibilityService() {
     }
 
     companion object {
+        private const val PREFS = "overlay"
+        private const val KEY_BACK_X = "back_x"
+        private const val KEY_BACK_Y = "back_y"
+
         @Volatile var instance: ScrollService? = null
             private set
 

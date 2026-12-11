@@ -93,6 +93,7 @@ class MainActivity : Activity() {
         super.onResume()
         web.onResume()
         CaptureState.addListener(listener)
+        ScrollService.instance?.ownAppShown()
         render()
         maybeImport()
     }
