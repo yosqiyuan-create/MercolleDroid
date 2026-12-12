@@ -44,9 +44,12 @@ class ScrollService : AccessibilityService() {
         instance = this
         ignoredPackages = buildIgnoredPackages()
         updateBackButton()
+        main.removeCallbacks(checker)
+        main.postDelayed(checker, CHECK_MS)
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        main.removeCallbacks(checker)
         removeOverlayNow()
         removeBackButtonNow()
         instance = null
@@ -54,6 +57,7 @@ class ScrollService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        main.removeCallbacks(checker)
         removeOverlayNow()
         removeBackButtonNow()
         instance = null
@@ -274,18 +278,66 @@ class ScrollService : AccessibilityService() {
     }
 
     /**
-     * 「戻る」ボタンの表示条件（v1.0.7。変える時は README の「戻る」の項の経緯を読むこと）：
+     * 「戻る」ボタンの表示条件（v1.0.9。変える時は README の「戻る」の項の経緯を読むこと）：
      *  - 撮影中は出さない（赤い「止める」を優先）
      *  - メルコレドロイドの画面が見えている間は出さない（MainActivity の onStart / onStop で決まる）
-     *  - 「フリマ画面を見ている」状態（「開く」〜 戻る／ホーム画面／撮影の終わり）で、
-     *    前にいるアプリがフリマの画面（開いたブラウザ・既定のブラウザ・フリマ4アプリ）の時だけ出す（FleaTarget）
+     *  - 「フリマ画面を見ている」状態（「開く」で開始。戻るボタン・撮影の終わり・ホーム画面が HOME_END_MS 続いた時に終了）の間は、
+     *    ホーム画面以外なら出す。フリマかどうか分からない時も出す
+     *  - CHECK_MS ごとに見直し、出ているはずなのに消えていたら出し直す（画面の回転などで外へはみ出た時は位置も直す）
      */
     private fun updateBackButton() {
-        main.post {
-            val want = !ownScreenVisible && overlay == null && !CaptureState.isActive &&
-                FleaTarget.shouldShowBack(this, frontPkg)
-            if (want && backButton == null) addBackButton()
-            if (!want && backButton != null) removeBackButtonNow()
+        main.post { refreshBackButton() }
+    }
+
+    private fun refreshBackButton() {
+        val front = frontPkg
+        val home = front != null && front in homePackages()
+        // ホーム画面が続いたら「見ている」状態を終える（「最近使ったアプリ」の画面で一瞬ホームになった時は終えない）
+        if (home) {
+            if (homeSince == 0L) homeSince = android.os.SystemClock.uptimeMillis()
+            else if (android.os.SystemClock.uptimeMillis() - homeSince >= HOME_END_MS) FleaTarget.endViewing(this)
+        } else {
+            homeSince = 0L
+        }
+        val want = !ownScreenVisible && overlay == null && !CaptureState.isActive &&
+            FleaTarget.shouldShowBack(this, front, home)
+        val b = backButton
+        if (want) {
+            if (b == null) addBackButton()
+            else if (!b.isAttachedToWindow) { removeBackButtonNow(); addBackButton() }
+            else clampBackButton()
+        } else if (b != null) {
+            removeBackButtonNow()
+        }
+    }
+
+    private var homeSince = 0L
+
+    private val checker = object : Runnable {
+        override fun run() {
+            try { refreshBackButton() } catch (_: Throwable) {}
+            main.postDelayed(this, CHECK_MS)
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // 画面の回転：ボタンが画面の外へはみ出さないよう位置を直す
+        main.postDelayed({ try { refreshBackButton() } catch (_: Throwable) {} }, 300)
+    }
+
+    /** ボタンが画面の外にはみ出ていたら、画面の中へ戻す */
+    private fun clampBackButton() {
+        val v = backButton ?: return
+        val lp = backParams ?: return
+        val (w, h) = screenSize()
+        val vw = if (v.width > 0) v.width else 200
+        val vh = if (v.height > 0) v.height else 120
+        val nx = lp.x.coerceIn(0, (w - vw).coerceAtLeast(0))
+        val ny = lp.y.coerceIn(0, (h - vh).coerceAtLeast(0))
+        if (nx != lp.x || ny != lp.y) {
+            lp.x = nx; lp.y = ny
+            try { (getSystemService(Context.WINDOW_SERVICE) as WindowManager).updateViewLayout(v, lp) } catch (_: Throwable) {}
         }
     }
 
@@ -398,6 +450,10 @@ class ScrollService : AccessibilityService() {
         @Volatile var ownScreenVisible = false
 
         private const val RECENTS_GAP_MS = 450L
+        /** 「戻る」ボタンを見直す間隔 */
+        private const val CHECK_MS = 1000L
+        /** ホーム画面がこれだけ続いたら「フリマ画面を見ている」状態を終える */
+        private const val HOME_END_MS = 5000L
 
         private const val PREFS = "overlay"
         private const val KEY_BACK_X = "back_x"
