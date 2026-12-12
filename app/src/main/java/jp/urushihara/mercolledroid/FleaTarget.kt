@@ -20,7 +20,13 @@ object FleaTarget {
         prefs(c).edit().putString(KEY_URL, url.toString()).remove(KEY_PKG).putBoolean(KEY_WAIT, true).apply()
     }
 
-    /** 「開く」の後に初めて前に出た、このアプリ以外のアプリを覚える */
+    /** 「開く」で何か開いた事があるか */
+    fun hasOpened(c: Context): Boolean = prefs(c).getString(KEY_URL, null) != null
+
+    /** 「開く」で開いたアプリ（まだ分からなければ null） */
+    fun pkg(c: Context): String? = prefs(c).getString(KEY_PKG, null)
+
+    /** 「開く」の後に初めて前に出た、このアプリ・ホーム画面以外のアプリを覚える（呼ぶ側で除いておく） */
     fun sawApp(c: Context, pkg: String) {
         val p = prefs(c)
         if (p.getBoolean(KEY_WAIT, false)) p.edit().putString(KEY_PKG, pkg).putBoolean(KEY_WAIT, false).apply()

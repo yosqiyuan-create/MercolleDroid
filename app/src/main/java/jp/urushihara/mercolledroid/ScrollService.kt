@@ -65,9 +65,9 @@ class ScrollService : AccessibilityService() {
         val pkg = event.packageName?.toString() ?: return
         // 通知の帯・キーボード・アプリ選択の画面等は「前のアプリ」が変わったとは見ない
         if (pkg in ignoredPackages) return
-        // ここで分かる「前のアプリ」は、撮影開始の待ちとフリマの記録にだけ使う。
-        // 「戻る」ボタンを出すかどうかには使わない（v1.0.3 でここの判定が変わり、ボタンが出なくなったため）
-        otherAppInFront = pkg != packageName
+        frontPkg = pkg
+        val home = pkg in homePackages()
+        otherAppInFront = pkg != packageName && !home
         if (otherAppInFront) FleaTarget.sawApp(this, pkg)
         updateBackButton()
     }
@@ -216,6 +216,8 @@ class ScrollService : AccessibilityService() {
     private var backButton: View? = null
     private var backParams: WindowManager.LayoutParams? = null
     @Volatile private var otherAppInFront = false
+    /** 最後に前に出たアプリ（通知の帯・キーボード・アプリ選択の画面は除く） */
+    @Volatile private var frontPkg: String? = null
     private var ignoredPackages: Set<String> = emptySet()
 
     private fun buildIgnoredPackages(): Set<String> {
@@ -228,23 +230,49 @@ class ScrollService : AccessibilityService() {
         return s
     }
 
-    /** このアプリ以外のアプリが前に出ているか（撮影開始の待ちに使う） */
+    /**
+     * ホーム画面のアプリ。既定のホームアプリ1つだけを見る（一覧で取ると、端末によっては関係ないアプリまで入るため）。
+     * 既定が決まっていない時だけ、ホームになれるアプリ全部。
+     */
+    private fun homePackages(): Set<String> = try {
+        val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        @Suppress("DEPRECATION")
+        val def = packageManager.resolveActivity(i, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.packageName
+        if (def != null && def != "android") setOf(def)
+        else {
+            @Suppress("DEPRECATION")
+            packageManager.queryIntentActivities(i, 0).map { it.activityInfo.packageName }.filter { it != packageName }.toSet()
+        }
+    } catch (_: Throwable) {
+        emptySet()
+    }
+
+    /** このアプリ・ホーム画面以外のアプリが前に出ているか（撮影開始の待ちに使う） */
     fun isOtherAppInFront(): Boolean = otherAppInFront
 
     /** MainActivity の画面が見えている／見えなくなった時に呼ぶ */
     fun ownScreenChanged() {
-        if (ownScreenVisible) otherAppInFront = false
+        if (ownScreenVisible) {
+            otherAppInFront = false
+            frontPkg = packageName
+        }
         updateBackButton()
     }
 
     /**
-     * 「戻る」ボタンを出すのは「メルコレドロイドの画面が見えていない・撮影中でない」時。
-     * どのアプリが前にいるかの判定（ユーザー補助のイベント）には頼らない。
-     * 画面が見えているかは MainActivity の onStart / onStop で決まるので、端末やブラウザの違いで外れない。
+     * 「戻る」ボタンを出すのは、次の全部が揃った時だけ：
+     *  - メルコレドロイドの画面が見えていない（MainActivity の onStart / onStop で決まる。v1.0.4 から）
+     *  - 撮影中でない
+     *  - 「開く」で開いたフリマのアプリが前にいる（ホーム画面や他のアプリでは出さない）
+     *    開いたアプリがまだ分からない時は、ホーム画面以外なら出す（ボタンが全く出なくなる事を避けるため）
      */
     private fun updateBackButton() {
         main.post {
-            val want = !ownScreenVisible && overlay == null && !CaptureState.isActive
+            val flea = FleaTarget.pkg(this)
+            val front = frontPkg
+            val fleaInFront = FleaTarget.hasOpened(this) && front != null && front != packageName &&
+                (if (flea != null) front == flea else front !in homePackages())
+            val want = !ownScreenVisible && overlay == null && !CaptureState.isActive && fleaInFront
             if (want && backButton == null) addBackButton()
             if (!want && backButton != null) removeBackButtonNow()
         }
