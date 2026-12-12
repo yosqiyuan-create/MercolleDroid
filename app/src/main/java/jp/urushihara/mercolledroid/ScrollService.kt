@@ -43,6 +43,7 @@ class ScrollService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         ignoredPackages = buildIgnoredPackages()
+        updateBackButton()
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
@@ -62,9 +63,11 @@ class ScrollService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
         val pkg = event.packageName?.toString() ?: return
-        // 通知の帯・キーボード等は「前のアプリ」が変わったとは見ない
+        // 通知の帯・キーボード・アプリ選択の画面等は「前のアプリ」が変わったとは見ない
         if (pkg in ignoredPackages) return
-        otherAppInFront = pkg != packageName && pkg !in launcherPackages()
+        // ここで分かる「前のアプリ」は、撮影開始の待ちとフリマの記録にだけ使う。
+        // 「戻る」ボタンを出すかどうかには使わない（v1.0.3 でここの判定が変わり、ボタンが出なくなったため）
+        otherAppInFront = pkg != packageName
         if (otherAppInFront) FleaTarget.sawApp(this, pkg)
         updateBackButton()
     }
@@ -225,27 +228,23 @@ class ScrollService : AccessibilityService() {
         return s
     }
 
-    /** ホーム画面のアプリ（ここでは「戻る」を出さない） */
-    private fun launcherPackages(): Set<String> = try {
-        val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-        @Suppress("DEPRECATION")
-        packageManager.queryIntentActivities(i, 0).map { it.activityInfo.packageName }.toSet()
-    } catch (_: Throwable) {
-        emptySet()
-    }
-
-    /** このアプリ・ホーム画面以外のアプリが前に出ているか（撮影開始の待ちに使う） */
+    /** このアプリ以外のアプリが前に出ているか（撮影開始の待ちに使う） */
     fun isOtherAppInFront(): Boolean = otherAppInFront
 
-    /** このアプリの画面が前に出た時（MainActivity から呼ぶ） */
-    fun ownAppShown() {
-        otherAppInFront = false
+    /** MainActivity の画面が見えている／見えなくなった時に呼ぶ */
+    fun ownScreenChanged() {
+        if (ownScreenVisible) otherAppInFront = false
         updateBackButton()
     }
 
+    /**
+     * 「戻る」ボタンを出すのは「メルコレドロイドの画面が見えていない・撮影中でない」時。
+     * どのアプリが前にいるかの判定（ユーザー補助のイベント）には頼らない。
+     * 画面が見えているかは MainActivity の onStart / onStop で決まるので、端末やブラウザの違いで外れない。
+     */
     private fun updateBackButton() {
         main.post {
-            val want = otherAppInFront && overlay == null && !CaptureState.isActive
+            val want = !ownScreenVisible && overlay == null && !CaptureState.isActive
             if (want && backButton == null) addBackButton()
             if (!want && backButton != null) removeBackButtonNow()
         }
@@ -331,7 +330,6 @@ class ScrollService : AccessibilityService() {
 
     /** 「戻る」：このアプリの最初の画面（メルコレの画面）を前に出す */
     private fun goBackToApp() {
-        otherAppInFront = false
         removeBackButtonNow()
         try {
             startActivity(
@@ -356,6 +354,9 @@ class ScrollService : AccessibilityService() {
     }
 
     companion object {
+        /** MainActivity の画面が見えているか（onStart で true、onStop で false） */
+        @Volatile var ownScreenVisible = false
+
         private const val PREFS = "overlay"
         private const val KEY_BACK_X = "back_x"
         private const val KEY_BACK_Y = "back_y"

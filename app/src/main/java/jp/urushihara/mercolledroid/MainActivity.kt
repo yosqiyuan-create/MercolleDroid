@@ -104,9 +104,20 @@ class MainActivity : Activity() {
         }
         web.onResume()
         CaptureState.addListener(listener)
-        ScrollService.instance?.ownAppShown()
         render()
         maybeImport()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        ScrollService.ownScreenVisible = true
+        ScrollService.instance?.ownScreenChanged()
+    }
+
+    override fun onStop() {
+        ScrollService.ownScreenVisible = false
+        ScrollService.instance?.ownScreenChanged()
+        super.onStop()
     }
 
     override fun onPause() {
