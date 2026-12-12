@@ -497,6 +497,8 @@ class MainActivity : Activity() {
             i.addCategory(Intent.CATEGORY_BROWSABLE)
             i.component = null
             i.selector = null
+            // ブラウザに「メルコレドロイドから開いた」と伝える（Chrome は同じタブを使い回す。撮影開始で同じ画面を出し直せるように）
+            i.putExtra(android.provider.Browser.EXTRA_APPLICATION_ID, packageName)
             startActivity(i)
             if (u.scheme == "https" || u.scheme == "http" || u.scheme == "intent") FleaTarget.opened(this, u)
         } catch (e: Throwable) {
@@ -668,14 +670,15 @@ class MainActivity : Activity() {
                 .putExtra(CaptureService.EXTRA_RESULT_CODE, resultCode)
                 .putExtra(CaptureService.EXTRA_DATA, data)
             startForegroundService(svc)
-            // 「開く」で開いたフリマの画面を前に出す（撮影はその画面で進む）。
-            // moveTaskToBack だけだと、「戻る」で戻って来た時などにホーム画面が出てしまう
-            val back = FleaTarget.bringBackIntent(this)
-            var shown = false
-            if (back != null) {
-                try { startActivity(back); shown = true } catch (_: Throwable) {}
-            }
-            if (!shown) moveTaskToBack(true)
+            // 「開く」で開いたフリマの画面（いま開いたままの検索画面）を前に出す。撮影はその画面で進む。
+            //  - まず「最近使ったアプリ」を2回押すのと同じ操作で、1つ前のアプリ（＝戻るボタンで離れたフリマ）に切り替える。
+            //    アプリを起動し直さないので、検索画面のまま出る（v1.0.3〜1.0.7 はアプリの起動 Intent を送っていて、
+            //    メルカリのアプリではトップ／登録画面が出てしまった）
+            //  - 出なかった時は CaptureService が「開く」の URL を開き直す（FleaTarget.bringBackIntent）
+            //  - 「開く」をまだ使っていない時は、今までどおりこの画面を後ろに下げるだけ
+            val a11y = ScrollService.instance
+            if (FleaTarget.hasUrl(this) && a11y != null) a11y.switchToPreviousApp()
+            else moveTaskToBack(true)
         } catch (e: Throwable) {
             CaptureState.failed(App.fullText(e, "撮影を始められませんでした"))
             showError(e, "撮影を始められませんでした")

@@ -94,13 +94,17 @@ class CaptureService : Service() {
             ShotHandoff.clear(this)
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.JAPAN).format(Date())
 
-            // このアプリの画面が後ろに下がり、フリマの画面が前に出るのを待つ（最大 FRONT_WAIT_MS）。
-            // 出たら、描画が落ち着くまで START_DELAY_MS 待ってから撮り始める
+            // フリマの検索画面が前に出るのを待つ。出たら、描画が落ち着くまで START_DELAY_MS 待ってから撮り始める。
+            //  1. MainActivity が「1つ前のアプリに切り替え」をしている（今開いている検索画面がそのまま出る）
+            //  2. SWITCH_WAIT_MS 待ってもフリマが出なければ、「開く」の URL を開き直す（FleaTarget.bringBackIntent）
             waitFirstFrame()
-            val until = SystemClock.uptimeMillis() + FRONT_WAIT_MS
-            while (!stopRequested && SystemClock.uptimeMillis() < until) {
-                if (ScrollService.instance?.isOtherAppInFront() == true) break
-                Thread.sleep(100)
+            if (FleaTarget.hasUrl(this)) {
+                if (!waitFront(SWITCH_WAIT_MS) { FleaTarget.isFleaApp(this, it) } && !stopRequested) {
+                    FleaTarget.bringBackIntent(this)?.let { i -> try { startActivity(i) } catch (_: Throwable) {} }
+                    waitFront(FRONT_WAIT_MS) { FleaTarget.isFleaApp(this, it) }
+                }
+            } else {
+                waitFront(FRONT_WAIT_MS) { ScrollService.instance?.isOtherAppInFront() == true }
             }
             if (!sleepUnlessStopped(START_DELAY_MS)) return
 
@@ -194,6 +198,16 @@ class CaptureService : Service() {
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             r.surface, null, handler
         )
+    }
+
+    /** 前のアプリが ok になるまで待つ（最大 ms）。なれば true */
+    private fun waitFront(ms: Long, ok: (String?) -> Boolean): Boolean {
+        val until = SystemClock.uptimeMillis() + ms
+        while (!stopRequested && SystemClock.uptimeMillis() < until) {
+            if (ok(ScrollService.instance?.frontPackage())) return true
+            Thread.sleep(100)
+        }
+        return false
     }
 
     private fun waitFirstFrame() {
@@ -297,6 +311,8 @@ class CaptureService : Service() {
         const val START_DELAY_MS = 2500L
         /** フリマの画面が前に出るのを待つ上限 */
         const val FRONT_WAIT_MS = 8000L
+        /** 「1つ前のアプリに切り替え」でフリマが出るのを待つ上限（出なければ URL を開き直す） */
+        const val SWITCH_WAIT_MS = 4000L
         /** 浮動ボタンを消してから撮るまでの待ち */
         const val OVERLAY_HIDE_MS = 250L
         /** 念のための上限（ずっと終わらない画面への備え） */

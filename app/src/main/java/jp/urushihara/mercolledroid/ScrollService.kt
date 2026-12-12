@@ -247,6 +247,20 @@ class ScrollService : AccessibilityService() {
         emptySet()
     }
 
+    /** 今前にいるアプリ（分からなければ null） */
+    fun frontPackage(): String? = frontPkg
+
+    /**
+     * 1つ前に使っていたアプリに切り替える（「最近使ったアプリ」ボタンを素早く2回押すのと同じ）。
+     * アプリを起動し直さず、そのアプリの今の画面がそのまま前に出る。
+     */
+    fun switchToPreviousApp() {
+        main.postDelayed({
+            performGlobalAction(GLOBAL_ACTION_RECENTS)
+            main.postDelayed({ performGlobalAction(GLOBAL_ACTION_RECENTS) }, RECENTS_GAP_MS)
+        }, 400)
+    }
+
     /** このアプリ・ホーム画面以外のアプリが前に出ているか（撮影開始の待ちに使う） */
     fun isOtherAppInFront(): Boolean = otherAppInFront
 
@@ -382,6 +396,8 @@ class ScrollService : AccessibilityService() {
     companion object {
         /** MainActivity の画面が見えているか（onStart で true、onStop で false） */
         @Volatile var ownScreenVisible = false
+
+        private const val RECENTS_GAP_MS = 450L
 
         private const val PREFS = "overlay"
         private const val KEY_BACK_X = "back_x"

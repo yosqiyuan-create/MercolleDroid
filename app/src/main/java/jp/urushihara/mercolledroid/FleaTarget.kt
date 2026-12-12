@@ -53,6 +53,12 @@ object FleaTarget {
 
     fun isViewing(c: Context): Boolean = prefs(c).getBoolean(KEY_VIEWING, false)
 
+    fun hasUrl(c: Context): Boolean = prefs(c).getString(KEY_URL, null) != null
+
+    /** そのアプリがフリマの画面か（撮影開始の待ちに使う） */
+    fun isFleaApp(c: Context, pkg: String?): Boolean =
+        pkg != null && pkg != c.packageName && isFleaScreen(c, pkg, prefs(c).getString(KEY_OPENER, null))
+
     /**
      * 前に出たアプリを知らせる（ScrollService から。通知の帯・キーボード等は除いてから呼ぶ）。
      * ホーム画面なら「見ている」状態を終える。
@@ -92,21 +98,16 @@ object FleaTarget {
     }
 
     /**
-     * 覚えておいたフリマの画面を前に出す Intent。
-     * アプリが分かっていれば、そのアプリの今の画面（開いていたタブ・一覧）をそのまま前に出す。
-     * 分からなければ、「開く」の URL をもう一度開く。どちらも無ければ null。
+     * 「1つ前のアプリに切り替える」でフリマが出なかった時の予備：「開く」と同じ URL を同じ形でもう一度開く。
+     * フリマのアプリが URL を受け取っていた時は、そのアプリの同じ画面が前に出る（同じ Intent なので起動し直さない）。
+     * Chrome は「開く」と同じタブで検索画面を出し直す。
+     * アプリの起動 Intent（getLaunchIntentForPackage）は使わない：メルカリ等ではトップ／登録画面が新しく開くため。
      */
     fun bringBackIntent(c: Context): Intent? {
-        val p = prefs(c)
-        val pkg = p.getString(KEY_PKG, null) ?: p.getString(KEY_OPENER, null)
-        if (pkg != null && pkg != c.packageName) {
-            c.packageManager.getLaunchIntentForPackage(pkg)?.let {
-                return it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-        }
-        val url = p.getString(KEY_URL, null) ?: return null
+        val url = prefs(c).getString(KEY_URL, null) ?: return null
         return Intent(Intent.ACTION_VIEW, Uri.parse(url))
             .addCategory(Intent.CATEGORY_BROWSABLE)
+            .putExtra(android.provider.Browser.EXTRA_APPLICATION_ID, c.packageName)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
 
