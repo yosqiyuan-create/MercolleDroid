@@ -94,8 +94,14 @@ class CaptureService : Service() {
             ShotHandoff.clear(this)
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.JAPAN).format(Date())
 
-            // このアプリの画面が後ろに下がり、フリマの画面に戻るのを待つ
+            // このアプリの画面が後ろに下がり、フリマの画面が前に出るのを待つ（最大 FRONT_WAIT_MS）。
+            // 出たら、描画が落ち着くまで START_DELAY_MS 待ってから撮り始める
             waitFirstFrame()
+            val until = SystemClock.uptimeMillis() + FRONT_WAIT_MS
+            while (!stopRequested && SystemClock.uptimeMillis() < until) {
+                if (ScrollService.instance?.isOtherAppInFront() == true) break
+                Thread.sleep(100)
+            }
             if (!sleepUnlessStopped(START_DELAY_MS)) return
 
             CaptureState.running()
@@ -286,6 +292,8 @@ class CaptureService : Service() {
         const val SCROLL_WAIT_MS = 2000L
         /** 撮影開始から1枚目までの待ち（フリマの画面に戻る時間） */
         const val START_DELAY_MS = 2500L
+        /** フリマの画面が前に出るのを待つ上限 */
+        const val FRONT_WAIT_MS = 8000L
         /** 浮動ボタンを消してから撮るまでの待ち */
         const val OVERLAY_HIDE_MS = 250L
         /** 念のための上限（ずっと終わらない画面への備え） */

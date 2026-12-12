@@ -487,6 +487,7 @@ class MainActivity : Activity() {
             i.component = null
             i.selector = null
             startActivity(i)
+            if (u.scheme == "https" || u.scheme == "http" || u.scheme == "intent") FleaTarget.opened(this, u)
         } catch (e: Throwable) {
             showError(e, "開けませんでした: $u")
         }
@@ -656,8 +657,14 @@ class MainActivity : Activity() {
                 .putExtra(CaptureService.EXTRA_RESULT_CODE, resultCode)
                 .putExtra(CaptureService.EXTRA_DATA, data)
             startForegroundService(svc)
-            // フリマの画面に戻す（撮影は戻った画面で進む）
-            moveTaskToBack(true)
+            // 「開く」で開いたフリマの画面を前に出す（撮影はその画面で進む）。
+            // moveTaskToBack だけだと、「戻る」で戻って来た時などにホーム画面が出てしまう
+            val back = FleaTarget.bringBackIntent(this)
+            var shown = false
+            if (back != null) {
+                try { startActivity(back); shown = true } catch (_: Throwable) {}
+            }
+            if (!shown) moveTaskToBack(true)
         } catch (e: Throwable) {
             CaptureState.failed(App.fullText(e, "撮影を始められませんでした"))
             showError(e, "撮影を始められませんでした")

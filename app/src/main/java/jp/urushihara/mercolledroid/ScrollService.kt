@@ -65,6 +65,7 @@ class ScrollService : AccessibilityService() {
         // 通知の帯・キーボード等は「前のアプリ」が変わったとは見ない
         if (pkg in ignoredPackages) return
         otherAppInFront = pkg != packageName && pkg !in launcherPackages()
+        if (otherAppInFront) FleaTarget.sawApp(this, pkg)
         updateBackButton()
     }
     override fun onInterrupt() {}
@@ -215,7 +216,7 @@ class ScrollService : AccessibilityService() {
     private var ignoredPackages: Set<String> = emptySet()
 
     private fun buildIgnoredPackages(): Set<String> {
-        val s = mutableSetOf("com.android.systemui")
+        val s = mutableSetOf("com.android.systemui", "android")
         try {
             val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
             imm.inputMethodList.forEach { s += it.packageName }
@@ -232,6 +233,9 @@ class ScrollService : AccessibilityService() {
     } catch (_: Throwable) {
         emptySet()
     }
+
+    /** このアプリ・ホーム画面以外のアプリが前に出ているか（撮影開始の待ちに使う） */
+    fun isOtherAppInFront(): Boolean = otherAppInFront
 
     /** このアプリの画面が前に出た時（MainActivity から呼ぶ） */
     fun ownAppShown() {
