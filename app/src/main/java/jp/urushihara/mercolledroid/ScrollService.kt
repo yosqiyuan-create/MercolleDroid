@@ -68,7 +68,7 @@ class ScrollService : AccessibilityService() {
         frontPkg = pkg
         val home = pkg in homePackages()
         otherAppInFront = pkg != packageName && !home
-        if (otherAppInFront) FleaTarget.sawApp(this, pkg)
+        FleaTarget.onFront(this, pkg, home)
         updateBackButton()
     }
     override fun onInterrupt() {}
@@ -260,19 +260,16 @@ class ScrollService : AccessibilityService() {
     }
 
     /**
-     * 「戻る」ボタンを出すのは、次の全部が揃った時だけ：
-     *  - メルコレドロイドの画面が見えていない（MainActivity の onStart / onStop で決まる。v1.0.4 から）
-     *  - 撮影中でない
-     *  - 「開く」で開いたフリマのアプリが前にいる（ホーム画面や他のアプリでは出さない）
-     *    開いたアプリがまだ分からない時は、ホーム画面以外なら出す（ボタンが全く出なくなる事を避けるため）
+     * 「戻る」ボタンの表示条件（v1.0.7。変える時は README の「戻る」の項の経緯を読むこと）：
+     *  - 撮影中は出さない（赤い「止める」を優先）
+     *  - メルコレドロイドの画面が見えている間は出さない（MainActivity の onStart / onStop で決まる）
+     *  - 「フリマ画面を見ている」状態（「開く」〜 戻る／ホーム画面／撮影の終わり）で、
+     *    前にいるアプリがフリマの画面（開いたブラウザ・既定のブラウザ・フリマ4アプリ）の時だけ出す（FleaTarget）
      */
     private fun updateBackButton() {
         main.post {
-            val flea = FleaTarget.pkg(this)
-            val front = frontPkg
-            val fleaInFront = FleaTarget.hasOpened(this) && front != null && front != packageName &&
-                (if (flea != null) front == flea else front !in homePackages())
-            val want = !ownScreenVisible && overlay == null && !CaptureState.isActive && fleaInFront
+            val want = !ownScreenVisible && overlay == null && !CaptureState.isActive &&
+                FleaTarget.shouldShowBack(this, frontPkg)
             if (want && backButton == null) addBackButton()
             if (!want && backButton != null) removeBackButtonNow()
         }
@@ -358,6 +355,7 @@ class ScrollService : AccessibilityService() {
 
     /** 「戻る」：このアプリの最初の画面（メルコレの画面）を前に出す */
     private fun goBackToApp() {
+        FleaTarget.endViewing(this)
         removeBackButtonNow()
         try {
             startActivity(

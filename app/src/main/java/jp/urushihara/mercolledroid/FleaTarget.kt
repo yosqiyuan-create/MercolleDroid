@@ -2,34 +2,93 @@ package jp.urushihara.mercolledroid
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 
 /**
  * メルコレの「開く」で開いたフリマの画面を覚えておく。
- * 撮影の許可が下りたら、ホーム画面ではなくこの画面を前に出してから撮り始めるため。
- *  - url：「開く」で外へ渡した URL
- *  - pkg：その後に前に出たアプリ（ブラウザやフリマアプリ）。ScrollService が見つけて入れる
+ *
+ * 1. 「フリマ画面を見ている」状態（viewing）
+ *    「開く」で始まり、「戻る」ボタンでメルコレドロイドに戻った時・ホーム画面に戻った時・撮影が終わった時に終わる。
+ *    この状態の間、フリマの画面（下の isFleaScreen）が前にある時だけ「戻る」ボタンを出す。
+ * 2. 撮影開始の時に前に出す画面（pkg / url）
+ *    「開く」の後に最後に前にいたフリマの画面のアプリ。分からなければ「開く」の URL を開き直す。
+ *
+ * 「フリマの画面」＝次のどれかのアプリが前にいる時：
+ *  - 「開く」の後に最初に前に出たアプリ（URL を受け取ったブラウザ等）
+ *  - 端末の既定のブラウザ
+ *  - フリマのアプリ（FLEA_APPS：メルカリ・Yahoo!フリマ・ラクマ・ヤフオク）
+ * ブラウザの中でどのページを見ているかは分からない（画面の中身を読まない作りのため）。
  */
 object FleaTarget {
     private const val PREFS = "flea"
     private const val KEY_URL = "url"
     private const val KEY_PKG = "pkg"
+    private const val KEY_OPENER = "opener"
     private const val KEY_WAIT = "waiting_pkg"
+    private const val KEY_VIEWING = "viewing"
+
+    /** フリマのアプリ（Google Play のパッケージ名） */
+    val FLEA_APPS = setOf(
+        "com.kouzoh.mercari",                       // メルカリ
+        "jp.co.yahoo.android.paypayfleamarket",     // Yahoo!フリマ（旧 PayPayフリマ）
+        "jp.co.fablic.fril",                        // ラクマ
+        "jp.co.yahoo.android.yauction",             // ヤフオク
+    )
 
     fun opened(c: Context, url: Uri) {
-        prefs(c).edit().putString(KEY_URL, url.toString()).remove(KEY_PKG).putBoolean(KEY_WAIT, true).apply()
+        prefs(c).edit()
+            .putString(KEY_URL, url.toString())
+            .remove(KEY_PKG)
+            .remove(KEY_OPENER)
+            .putBoolean(KEY_WAIT, true)
+            .putBoolean(KEY_VIEWING, true)
+            .apply()
     }
 
-    /** 「開く」で何か開いた事があるか */
-    fun hasOpened(c: Context): Boolean = prefs(c).getString(KEY_URL, null) != null
+    /** 「フリマ画面を見ている」状態を終える（戻るボタン・ホーム画面・撮影の終わり） */
+    fun endViewing(c: Context) {
+        prefs(c).edit().putBoolean(KEY_VIEWING, false).apply()
+    }
 
-    /** 「開く」で開いたアプリ（まだ分からなければ null） */
-    fun pkg(c: Context): String? = prefs(c).getString(KEY_PKG, null)
+    fun isViewing(c: Context): Boolean = prefs(c).getBoolean(KEY_VIEWING, false)
 
-    /** 「開く」の後に初めて前に出た、このアプリ・ホーム画面以外のアプリを覚える（呼ぶ側で除いておく） */
-    fun sawApp(c: Context, pkg: String) {
+    /**
+     * 前に出たアプリを知らせる（ScrollService から。通知の帯・キーボード等は除いてから呼ぶ）。
+     * ホーム画面なら「見ている」状態を終える。
+     */
+    fun onFront(c: Context, pkg: String, isHome: Boolean) {
         val p = prefs(c)
-        if (p.getBoolean(KEY_WAIT, false)) p.edit().putString(KEY_PKG, pkg).putBoolean(KEY_WAIT, false).apply()
+        if (isHome) {
+            if (p.getBoolean(KEY_VIEWING, false)) p.edit().putBoolean(KEY_VIEWING, false).apply()
+            return
+        }
+        if (pkg == c.packageName || p.getString(KEY_URL, null) == null) return
+        val waiting = p.getBoolean(KEY_WAIT, false)
+        val opener = if (waiting) pkg else p.getString(KEY_OPENER, null)
+        val e = p.edit()
+        if (waiting) e.putString(KEY_OPENER, pkg).putBoolean(KEY_WAIT, false)
+        if (isFleaScreen(c, pkg, opener)) e.putString(KEY_PKG, pkg)
+        e.apply()
+    }
+
+    /** このアプリが前にいる時に「戻る」ボタンを出すか */
+    fun shouldShowBack(c: Context, front: String?): Boolean {
+        if (front == null || front == c.packageName) return false
+        if (!isViewing(c)) return false
+        return isFleaScreen(c, front, prefs(c).getString(KEY_OPENER, null))
+    }
+
+    private fun isFleaScreen(c: Context, pkg: String, opener: String?): Boolean =
+        pkg in FLEA_APPS || pkg == opener || pkg == defaultBrowser(c)
+
+    private fun defaultBrowser(c: Context): String? = try {
+        val i = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com/")).addCategory(Intent.CATEGORY_BROWSABLE)
+        @Suppress("DEPRECATION")
+        val p = c.packageManager.resolveActivity(i, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.packageName
+        if (p == "android") null else p   // 既定が決まっていない時は選ぶ画面（android）が返る
+    } catch (_: Throwable) {
+        null
     }
 
     /**
@@ -39,7 +98,7 @@ object FleaTarget {
      */
     fun bringBackIntent(c: Context): Intent? {
         val p = prefs(c)
-        val pkg = p.getString(KEY_PKG, null)
+        val pkg = p.getString(KEY_PKG, null) ?: p.getString(KEY_OPENER, null)
         if (pkg != null && pkg != c.packageName) {
             c.packageManager.getLaunchIntentForPackage(pkg)?.let {
                 return it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

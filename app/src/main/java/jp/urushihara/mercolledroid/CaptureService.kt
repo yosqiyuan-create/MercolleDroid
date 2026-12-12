@@ -146,6 +146,7 @@ class CaptureService : Service() {
         } finally {
             // 開始待ちの途中で止めた時なども、「撮影中」のまま残さない（残ると「戻る」と「撮影開始」が出なくなる）
             if (CaptureState.isActive) CaptureState.finished(byEnd = false)
+            FleaTarget.endViewing(this)  // 撮影が終わったら「フリマ画面を見ている」状態も終える
             tearDown()
             ScrollService.instance?.removeOverlay()
             ScrollService.instance?.bringAppToFront()
