@@ -98,15 +98,8 @@ class CaptureService : Service() {
             //  1. MainActivity が「1つ前のアプリに切り替え」をしている（今開いている検索画面がそのまま出る）
             //  2. SWITCH_WAIT_MS 待ってもフリマが出なければ、「開く」の URL を開き直す（FleaTarget.bringBackIntent）
             waitFirstFrame()
-            bringFleaToFront()
+            bringFleaToFront()   // 確かめられなければ例外で止まる（違う画面は撮らない）
             if (stopRequested) return
-            if (!sleepUnlessStopped(START_DELAY_MS)) return
-            // 描画が落ち着くまで待つ間に別の画面になっていないか、もう一度だけ確かめる
-            if (!fleaInFront()) {
-                bringFleaToFront()
-                if (stopRequested) return
-                if (!sleepUnlessStopped(START_DELAY_MS)) return
-            }
 
             CaptureState.running()
             var prev: ScreenSig? = null
@@ -201,32 +194,64 @@ class CaptureService : Service() {
     }
 
     /**
-     * 撮影前に、「開く」で開いたままのフリマの画面（検索画面）を前に出す（v1.1.0）。
-     * 「前に出た」＝このアプリでもホーム画面でもないアプリが前にいる（浮動ボタンの知らせは数えない）。
-     * アプリの起動し直し（メルカリのトップ画面になる）を避けるため、起動し直さない方法から順に試す：
-     *  1. 1つ前のアプリへ切り替え（MainActivity が既に1回やっている。「最近使ったアプリ」2回）
+     * 撮影前に、「戻る」を押した時に見ていた検索画面が前に出ているのを確かめる（v1.1.2）。
+     * 確かめ方：前のアプリがこのアプリでもホーム画面でもなく、今の画面の指紋（ScreenSig）が
+     * 「戻る」を押した時の画面の指紋と MATCH_RATIO 以上一致する事（Android 10 以下はアプリ名と画面の種類が同じ事）。
+     * 起動し直す方法（アプリの起動・URL の開き直し）は使わない（メルカリのホーム等、別の画面になるため）。
+     * 試す順：
+     *  1. 1つ前のアプリへ切り替え（MainActivity が撮影開始の直後に「最近使ったアプリ」2回で実行済み）
      *  2. メルコレドロイドの画面を後ろに下げる（moveTaskToBack）
      *  3. もう一度「1つ前のアプリへ切り替え」
-     *  4. 最後の手段：「開く」と同じ URL を開き直す
-     * それでも出なければ、違う画面を撮らないようにエラーで止める。
+     * どれでも確かめられなければ、撮影を始めずに止め、何の画面が出ていたかをエラー（全文）に書く。
      */
     private fun bringFleaToFront() {
-        if (fleaInFront() || waitFront(SWITCH_WAIT_MS) { fleaInFront() }) return
-        if (stopRequested) return
-
-        MainActivity.live?.let { a -> a.runOnUiThread { try { a.moveTaskToBack(true) } catch (_: Throwable) {} } }
-        if (waitFront(STEP_WAIT_MS) { fleaInFront() } || stopRequested) return
-
-        ScrollService.instance?.switchToPreviousApp()
-        if (waitFront(SWITCH_WAIT_MS) { fleaInFront() } || stopRequested) return
-
-        FleaTarget.bringBackIntent(this)?.let { i -> try { startActivity(i) } catch (_: Throwable) {} }
-        if (waitFront(FRONT_WAIT_MS) { fleaInFront() } || stopRequested) return
-
-        throw IllegalStateException(
-            "フリマの画面を前に出せませんでした（今前にあるアプリ: ${ScrollService.instance?.frontPackage() ?: "不明"}）。\n" +
-                "違う画面を撮らないように止めました。フリマの検索画面を出してから、もう一度「撮影開始」を押してください。"
+        val ref = ScrollService.fleaRef
+        val log = StringBuilder()
+        val steps = listOf<Pair<String, () -> Unit>>(
+            "1つ前のアプリへ切り替え（撮影開始の直後）" to {},
+            "メルコレドロイドの画面を後ろに下げる" to {
+                MainActivity.live?.let { a -> a.runOnUiThread { try { a.moveTaskToBack(true) } catch (_: Throwable) {} } }
+                Unit
+            },
+            "1つ前のアプリへ切り替え（もう一度）" to { ScrollService.instance?.switchToPreviousApp(); Unit },
         )
+        for ((name, act) in steps) {
+            if (stopRequested) return
+            act()
+            waitFront(SWITCH_WAIT_MS) { fleaInFront() }
+            if (!sleepUnlessStopped(SETTLE_MS)) return
+            val (ok, detail) = checkScreen(ref)
+            log.append("・").append(name).append(" → ").append(detail).append('\n')
+            if (ok) return
+        }
+        val refText = if (ref == null) "「戻る」を押した時の画面の記録：なし（「戻る」ボタンでメルコレドロイドに戻っていない）"
+        else "「戻る」を押した時の画面：${ref.pkg ?: "不明"} / ${ref.cls ?: "不明"}（${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.JAPAN).format(java.util.Date(ref.at))}）" +
+            (if (ref.note.isNotEmpty()) "\n  ${ref.note}" else "")
+        throw IllegalStateException(
+            "開いた検索画面が前に出ているのを確かめられなかったので、撮影を始めずに止めました。\n" +
+                "フリマの検索画面で「戻る」ボタンを押してメルコレドロイドに戻り、もう一度「撮影開始」を押してください。\n\n" +
+                refText + "\n" + log.toString()
+        )
+    }
+
+    /** 今の画面が撮る検索画面か。結果と、何の画面が出ていたかの説明を返す */
+    private fun checkScreen(ref: ScrollService.Companion.FleaRef?): Pair<Boolean, String> {
+        val a = ScrollService.instance
+        val pkg = a?.frontPackage()
+        val cls = a?.frontClassName()
+        val what = "前の画面: ${pkg ?: "不明"} / ${cls ?: "不明"}"
+        if (!fleaInFront()) return false to "$what（メルコレドロイドかホーム画面、または不明）"
+        if (ref == null) return false to "$what（「戻る」を押した時の画面の記録が無いので確かめられない）"
+        val refSig = ref.sig
+        if (refSig == null) {
+            // 指紋が取れない端末（Android 10 以下など）：アプリ名と画面の種類で確かめる
+            val same = pkg == ref.pkg && cls == ref.cls
+            return same to "$what（アプリ名と画面の種類が${if (same) "同じ" else "違う"}）"
+        }
+        val bmp = grab()
+        val ratio = try { ScreenSig.of(bmp).sameRatio(refSig) } finally { bmp.recycle() }
+        val pct = (ratio * 100).toInt()
+        return (ratio >= MATCH_RATIO) to "$what、「戻る」を押した時の画面との一致 $pct%（${(MATCH_RATIO * 100).toInt()}% 以上で同じ画面）"
     }
 
     private fun fleaInFront(): Boolean = ScrollService.instance?.isOtherAppInFront() == true
@@ -346,6 +371,10 @@ class CaptureService : Service() {
         const val SWITCH_WAIT_MS = 3000L
         /** 「後ろに下げる」の後に待つ上限 */
         const val STEP_WAIT_MS = 2500L
+        /** 画面が切り替わってから、描画が落ち着くまで待つ時間 */
+        const val SETTLE_MS = 1500L
+        /** 「戻る」を押した時の画面と、この割合以上一致すれば同じ画面と見る */
+        const val MATCH_RATIO = 0.6
         /** 浮動ボタンを消してから撮るまでの待ち */
         const val OVERLAY_HIDE_MS = 250L
         /** 念のための上限（ずっと終わらない画面への備え） */

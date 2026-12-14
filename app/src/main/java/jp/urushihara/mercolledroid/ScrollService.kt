@@ -73,6 +73,7 @@ class ScrollService : AccessibilityService() {
         // 通知の帯・キーボード・アプリ選択の画面等は「前のアプリ」が変わったとは見ない
         if (pkg in ignoredPackages) return
         frontPkg = pkg
+        frontClass = event.className?.toString()
         val home = pkg in homePackages()
         otherAppInFront = pkg != packageName && !home
         FleaTarget.onFront(this, pkg, home)
@@ -257,6 +258,11 @@ class ScrollService : AccessibilityService() {
     /** 今前にいるアプリ（分からなければ null） */
     fun frontPackage(): String? = frontPkg
 
+    /** 今前にいる画面の種類（アプリの中の画面のクラス名。分からなければ null） */
+    fun frontClassName(): String? = frontClass
+
+    @Volatile private var frontClass: String? = null
+
     /**
      * 1つ前に使っていたアプリに切り替える（「最近使ったアプリ」ボタンを素早く2回押すのと同じ）。
      * アプリを起動し直さず、そのアプリの今の画面がそのまま前に出る。
@@ -415,7 +421,58 @@ class ScrollService : AccessibilityService() {
     /** 「戻る」：このアプリの最初の画面（メルコレの画面）を前に出す */
     private fun goBackToApp() {
         FleaTarget.endViewing(this)
-        removeBackButtonNow()
+        // 「戻る」を押した時に見ていた画面＝撮る検索画面。撮影開始の時に同じ画面が出ているかを確かめるため、
+        // その画面の小さな指紋（ScreenSig。幅96の白黒）と、アプリ名・画面の種類を覚えておく（v1.1.2）
+        val pkg = frontPkg
+        val cls = frontClass
+        if (Build.VERSION.SDK_INT >= 30) {
+            backButton?.visibility = View.INVISIBLE   // 指紋に「戻る」ボタンが写らないように
+            main.postDelayed({
+                takeReference(pkg, cls) {
+                    removeBackButtonNow()
+                    openApp()
+                }
+            }, 150)
+        } else {
+            fleaRef = FleaRef(pkg, cls, null, System.currentTimeMillis(), "Android 10 以下のため画面の指紋は取れません")
+            removeBackButtonNow()
+            openApp()
+        }
+    }
+
+    private fun takeReference(pkg: String?, cls: String?, then: () -> Unit) {
+        if (Build.VERSION.SDK_INT < 30) { then(); return }
+        try {
+            takeScreenshot(android.view.Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
+                override fun onSuccess(result: ScreenshotResult) {
+                    var note = ""
+                    val sig = try {
+                        val hb = result.hardwareBuffer
+                        val hw = android.graphics.Bitmap.wrapHardwareBuffer(hb, result.colorSpace)
+                        val soft = hw?.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
+                        hw?.recycle()
+                        hb.close()
+                        soft?.let { b -> ScreenSig.of(b).also { b.recycle() } }
+                    } catch (e: Throwable) {
+                        note = "画面の指紋を作れませんでした: $e"
+                        null
+                    }
+                    fleaRef = FleaRef(pkg, cls, sig, System.currentTimeMillis(), note)
+                    then()
+                }
+
+                override fun onFailure(errorCode: Int) {
+                    fleaRef = FleaRef(pkg, cls, null, System.currentTimeMillis(), "画面の指紋を取れませんでした（takeScreenshot エラー $errorCode）")
+                    then()
+                }
+            })
+        } catch (e: Throwable) {
+            fleaRef = FleaRef(pkg, cls, null, System.currentTimeMillis(), "画面の指紋を取れませんでした: $e")
+            then()
+        }
+    }
+
+    private fun openApp() {
         try {
             startActivity(
                 Intent(this, MainActivity::class.java)
@@ -441,6 +498,11 @@ class ScrollService : AccessibilityService() {
     companion object {
         /** MainActivity の画面が見えているか（onStart で true、onStop で false） */
         @Volatile var ownScreenVisible = false
+
+        /** 「戻る」を押した時に見ていた画面（撮る検索画面）の記録 */
+        class FleaRef(val pkg: String?, val cls: String?, val sig: ScreenSig?, val at: Long, val note: String)
+
+        @Volatile var fleaRef: FleaRef? = null
 
         private const val RECENTS_GAP_MS = 450L
         /** 「戻る」ボタンを見直す間隔 */
