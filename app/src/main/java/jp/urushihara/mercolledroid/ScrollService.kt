@@ -421,55 +421,52 @@ class ScrollService : AccessibilityService() {
     /** 「戻る」：このアプリの最初の画面（メルコレの画面）を前に出す */
     private fun goBackToApp() {
         FleaTarget.endViewing(this)
-        // 「戻る」を押した時に見ていた画面＝撮る検索画面。撮影開始の時に同じ画面が出ているかを確かめるため、
-        // その画面の小さな指紋（ScreenSig。幅96の白黒）と、アプリ名・画面の種類を覚えておく（v1.1.2）
-        val pkg = frontPkg
-        val cls = frontClass
-        if (Build.VERSION.SDK_INT >= 30) {
-            backButton?.visibility = View.INVISIBLE   // 指紋に「戻る」ボタンが写らないように
-            main.postDelayed({
-                takeReference(pkg, cls) {
-                    removeBackButtonNow()
-                    openApp()
-                }
-            }, 150)
-        } else {
-            fleaRef = FleaRef(pkg, cls, null, System.currentTimeMillis(), "Android 10 以下のため画面の指紋は取れません")
-            removeBackButtonNow()
-            openApp()
-        }
+        // 「戻る」を押した時に見ていた画面のアプリ名と画面の種類を覚えておく（撮影開始で止まった時のエラーに出す）
+        fleaRef = FleaRef(frontPkg, frontClass, null, System.currentTimeMillis(), "")
+        removeBackButtonNow()
+        openApp()
     }
 
-    private fun takeReference(pkg: String?, cls: String?, then: () -> Unit) {
-        if (Build.VERSION.SDK_INT < 30) { then(); return }
-        try {
-            takeScreenshot(android.view.Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
-                override fun onSuccess(result: ScreenshotResult) {
-                    var note = ""
-                    val sig = try {
-                        val hb = result.hardwareBuffer
-                        val hw = android.graphics.Bitmap.wrapHardwareBuffer(hb, result.colorSpace)
-                        val soft = hw?.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
-                        hw?.recycle()
-                        hb.close()
-                        soft?.let { b -> ScreenSig.of(b).also { b.recycle() } }
-                    } catch (e: Throwable) {
-                        note = "画面の指紋を作れませんでした: $e"
-                        null
+    /**
+     * 今前にある画面に出ている文字（text と説明文）を集める（v1.1.3。撮影開始で検索画面かを確かめる時だけ使う）。
+     * 保存も送信もしない。読めない時は null。
+     */
+    fun collectScreenTexts(maxNodes: Int = 4000): List<String>? {
+        val latch = CountDownLatch(1)
+        var result: List<String>? = null
+        main.post {
+            try {
+                val roots = mutableListOf<android.view.accessibility.AccessibilityNodeInfo>()
+                rootInActiveWindow?.let { roots += it }
+                if (roots.isEmpty()) {
+                    try {
+                        windows.filter { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION }
+                            .mapNotNullTo(roots) { it.root }
+                    } catch (_: Throwable) {
                     }
-                    fleaRef = FleaRef(pkg, cls, sig, System.currentTimeMillis(), note)
-                    then()
                 }
-
-                override fun onFailure(errorCode: Int) {
-                    fleaRef = FleaRef(pkg, cls, null, System.currentTimeMillis(), "画面の指紋を取れませんでした（takeScreenshot エラー $errorCode）")
-                    then()
+                if (roots.isNotEmpty()) {
+                    val out = ArrayList<String>()
+                    val stack = ArrayDeque<android.view.accessibility.AccessibilityNodeInfo>()
+                    roots.forEach { stack.addLast(it) }
+                    var seen = 0
+                    while (stack.isNotEmpty() && seen < maxNodes) {
+                        val n = stack.removeLast()
+                        seen++
+                        n.text?.toString()?.takeIf { it.isNotBlank() }?.let { out += it }
+                        n.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let { out += it }
+                        if (Build.VERSION.SDK_INT >= 26) n.hintText?.toString()?.takeIf { it.isNotBlank() }?.let { out += it }
+                        for (k in 0 until n.childCount) n.getChild(k)?.let { stack.addLast(it) }
+                    }
+                    result = out
                 }
-            })
-        } catch (e: Throwable) {
-            fleaRef = FleaRef(pkg, cls, null, System.currentTimeMillis(), "画面の指紋を取れませんでした: $e")
-            then()
+            } catch (_: Throwable) {
+            } finally {
+                latch.countDown()
+            }
         }
+        latch.await(5, TimeUnit.SECONDS)
+        return result
     }
 
     private fun openApp() {

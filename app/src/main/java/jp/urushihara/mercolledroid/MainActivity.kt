@@ -505,6 +505,14 @@ class MainActivity : Activity() {
             if (u.scheme == "https" || u.scheme == "http" || u.scheme == "intent") {
                 FleaTarget.opened(this, u)
                 ScrollService.instance?.refresh()   // 「開く」を押した時だけ「戻る」ボタンを出す
+                // 検索画面の判定に使うため、メルコレの検索ワード欄の言葉を覚える（v1.1.3）
+                try {
+                    web.evaluateJavascript(KEYWORD_JS) { r ->
+                        val w = try { org.json.JSONTokener(r).nextValue() as? String } catch (_: Throwable) { null }
+                        FleaTarget.setKeyword(this, w)
+                    }
+                } catch (_: Throwable) {
+                }
             }
         } catch (e: Throwable) {
             showError(e, "開けませんでした: $u")
@@ -695,6 +703,9 @@ class MainActivity : Activity() {
 
     companion object {
         @Volatile var current: MainActivity? = null
+
+        /** メルコレの検索ワード欄の中身（無ければ localStorage の keyword） */
+        private const val KEYWORD_JS = """(function(){try{var e=document.getElementById('keyword');if(e&&e.value)return e.value;for(var i=0;i<localStorage.length;i++){var k=localStorage.key(i);if(/keyword/i.test(k)){var v=localStorage.getItem(k);try{v=JSON.parse(v)}catch(_){}if(typeof v==='string'&&v)return v}}}catch(_){}return ''})()"""
         /** 画面が作られてから壊れるまでの間のこの画面（撮影開始で後ろに下げる時に使う） */
         @Volatile var live: MainActivity? = null
 

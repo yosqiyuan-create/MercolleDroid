@@ -26,6 +26,7 @@ object FleaTarget {
     private const val KEY_PKG = "pkg"
     private const val KEY_OPENER = "opener"
     private const val KEY_WAIT = "waiting_pkg"
+    private const val KEY_WORD = "word"
     private const val KEY_VIEWING = "back_on"  // v1.1.0 で名前を変えた（古い版の状態を持ち越さない）
 
     /** フリマのアプリ（Google Play のパッケージ名） */
@@ -41,10 +42,52 @@ object FleaTarget {
             .putString(KEY_URL, url.toString())
             .remove(KEY_PKG)
             .remove(KEY_OPENER)
+            .remove(KEY_WORD)
             .putBoolean(KEY_WAIT, true)
             .putBoolean(KEY_VIEWING, true)
             .apply()
     }
+
+    /** 「開く」を押した時にメルコレの検索ワード欄に入っていた言葉 */
+    fun setKeyword(c: Context, word: String?) {
+        if (!word.isNullOrBlank()) prefs(c).edit().putString(KEY_WORD, word.trim()).apply()
+    }
+
+    /**
+     * 検索画面の判定に使う検索ワードの候補（v1.1.3）。
+     * 1. メルコレの検索ワード欄の言葉  2. 「開く」の URL の中の言葉（?keyword=… など。英数字だけの決まり文句は除く）
+     */
+    fun keywords(c: Context): List<String> {
+        val p = prefs(c)
+        val out = LinkedHashSet<String>()
+        // メルコレの検索ワードが分かれば、それだけを使う（URL の中の関係ない言葉で間違えないように）
+        p.getString(KEY_WORD, null)?.let { return listOf(it) }
+        val url = p.getString(KEY_URL, null)
+        if (url != null) {
+            try {
+                val u = Uri.parse(url)
+                val parts = mutableListOf<String>()
+                for (k in u.queryParameterNames) u.getQueryParameters(k).forEach { parts += it }
+                u.pathSegments.forEach { parts += it }
+                for (raw in parts) {
+                    val w = raw.replace('+', ' ').trim()
+                    if (w.length < 2) continue
+                    if (w.all { it.isDigit() || it == ',' || it == '.' }) continue
+                    // on_sale・sold_out・search など、英数字と記号だけの短い決まり文句は検索ワードと見ない
+                    if (w.matches(Regex("[A-Za-z0-9_\\-.]{1,20}")) && w.lowercase() in URL_WORDS) continue
+                    out += w
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        return out.toList()
+    }
+
+    private val URL_WORDS = setOf(
+        "search", "keyword", "on_sale", "sold_out", "trading", "desc", "asc", "created_time", "score", "price",
+        "num_likes", "jp", "items", "item", "list", "closedsearch", "auction", "category", "sort", "order", "status",
+        "open", "closed", "sold", "selling", "www", "html", "true", "false", "a", "p", "q", "sc", "va", "n", "b"
+    )
 
     /** 「フリマ画面を見ている」状態を終える（戻るボタン・ホーム画面・撮影の終わり） */
     fun endViewing(c: Context) {

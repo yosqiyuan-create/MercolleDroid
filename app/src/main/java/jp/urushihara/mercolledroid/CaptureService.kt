@@ -194,18 +194,22 @@ class CaptureService : Service() {
     }
 
     /**
-     * 撮影前に、「戻る」を押した時に見ていた検索画面が前に出ているのを確かめる（v1.1.2）。
-     * 確かめ方：前のアプリがこのアプリでもホーム画面でもなく、今の画面の指紋（ScreenSig）が
-     * 「戻る」を押した時の画面の指紋と MATCH_RATIO 以上一致する事（Android 10 以下はアプリ名と画面の種類が同じ事）。
+     * 撮影前に、「開く」で開いた検索画面が前に出ているのを確かめる（v1.1.3）。
+     * 確かめ方（検索画面の特徴）：前のアプリがこのアプリでもホーム画面でもなく、
+     *  - 画面に検索ワード（「開く」を押した時のメルコレの検索ワード）が出ている
+     *  - 値段（¥1,234 や 1,234円）が MIN_PRICES 個以上出ている＝商品一覧
+     * の両方を満たす事。画面の文字はユーザー補助で読む（この確認の時だけ。保存も送信もしない）。
+     * v1.1.2 の「画面の指紋の一致率」は、端末の画面の撮り方の違いで 0% になり使えなかったのでやめた。
      * 起動し直す方法（アプリの起動・URL の開き直し）は使わない（メルカリのホーム等、別の画面になるため）。
      * 試す順：
      *  1. 1つ前のアプリへ切り替え（MainActivity が撮影開始の直後に「最近使ったアプリ」2回で実行済み）
      *  2. メルコレドロイドの画面を後ろに下げる（moveTaskToBack）
      *  3. もう一度「1つ前のアプリへ切り替え」
-     * どれでも確かめられなければ、撮影を始めずに止め、何の画面が出ていたかをエラー（全文）に書く。
+     * どれでも確かめられなければ、撮影を始めずに止め、理由（何の画面が出ていたか）をエラー全文に書く。
      */
     private fun bringFleaToFront() {
         val ref = ScrollService.fleaRef
+        val words = FleaTarget.keywords(this)
         val log = StringBuilder()
         val steps = listOf<Pair<String, () -> Unit>>(
             "1つ前のアプリへ切り替え（撮影開始の直後）" to {},
@@ -220,39 +224,55 @@ class CaptureService : Service() {
             act()
             waitFront(SWITCH_WAIT_MS) { fleaInFront() }
             if (!sleepUnlessStopped(SETTLE_MS)) return
-            val (ok, detail) = checkScreen(ref)
-            log.append("・").append(name).append(" → ").append(detail).append('\n')
-            if (ok) return
+            // 読み込みが遅い時のため、同じ画面で少し間をあけて2回まで見る
+            var res = checkScreen(words)
+            if (!res.first && fleaInFront()) {
+                if (!sleepUnlessStopped(SETTLE_MS)) return
+                res = checkScreen(words)
+            }
+            log.append("・").append(name).append(" → ").append(res.second).append('\n')
+            if (res.first) return
         }
         val refText = if (ref == null) "「戻る」を押した時の画面の記録：なし（「戻る」ボタンでメルコレドロイドに戻っていない）"
-        else "「戻る」を押した時の画面：${ref.pkg ?: "不明"} / ${ref.cls ?: "不明"}（${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.JAPAN).format(java.util.Date(ref.at))}）" +
-            (if (ref.note.isNotEmpty()) "\n  ${ref.note}" else "")
+        else "「戻る」を押した時の画面：${ref.pkg ?: "不明"} / ${ref.cls ?: "不明"}（${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.JAPAN).format(java.util.Date(ref.at))}）"
         throw IllegalStateException(
-            "開いた検索画面が前に出ているのを確かめられなかったので、撮影を始めずに止めました。\n" +
-                "フリマの検索画面で「戻る」ボタンを押してメルコレドロイドに戻り、もう一度「撮影開始」を押してください。\n\n" +
+            "検索画面が前に出ているのを確かめられなかったので、撮影を始めずに止めました。\n" +
+                "検索ワード：${if (words.isEmpty()) "不明" else words.joinToString("／")}\n" +
                 refText + "\n" + log.toString()
         )
     }
 
-    /** 今の画面が撮る検索画面か。結果と、何の画面が出ていたかの説明を返す */
-    private fun checkScreen(ref: ScrollService.Companion.FleaRef?): Pair<Boolean, String> {
+    /** 今の画面が検索画面か。結果と、何の画面が出ていたか（理由）を返す */
+    private fun checkScreen(words: List<String>): Pair<Boolean, String> {
         val a = ScrollService.instance
         val pkg = a?.frontPackage()
         val cls = a?.frontClassName()
         val what = "前の画面: ${pkg ?: "不明"} / ${cls ?: "不明"}"
         if (!fleaInFront()) return false to "$what（メルコレドロイドかホーム画面、または不明）"
-        if (ref == null) return false to "$what（「戻る」を押した時の画面の記録が無いので確かめられない）"
-        val refSig = ref.sig
-        if (refSig == null) {
-            // 指紋が取れない端末（Android 10 以下など）：アプリ名と画面の種類で確かめる
-            val same = pkg == ref.pkg && cls == ref.cls
-            return same to "$what（アプリ名と画面の種類が${if (same) "同じ" else "違う"}）"
+        val texts = a?.collectScreenTexts()
+            ?: return false to "$what（画面の文字を読めない。ユーザー補助をオフ→オンにし直すと直る事があります）"
+        val norm = texts.map { normalize(it) }
+        val hit = words.firstOrNull { w ->
+            val n = normalize(w)
+            if (n.isEmpty()) false
+            else if (norm.any { it.contains(n) }) true
+            else {
+                // 「Gショック 中古」のように複数の言葉の時は、全部の言葉がどこかに出ていれば良い
+                val parts = w.split(Regex("[\\s　]+")).map { normalize(it) }.filter { it.isNotEmpty() }
+                parts.size > 1 && parts.all { p -> norm.any { it.contains(p) } }
+            }
         }
-        val bmp = grab()
-        val ratio = try { ScreenSig.of(bmp).sameRatio(refSig) } finally { bmp.recycle() }
-        val pct = (ratio * 100).toInt()
-        return (ratio >= MATCH_RATIO) to "$what、「戻る」を押した時の画面との一致 $pct%（${(MATCH_RATIO * 100).toInt()}% 以上で同じ画面）"
+        val prices = texts.count { PRICE.containsMatchIn(it) }
+        val ok = hit != null && prices >= MIN_PRICES
+        val sample = texts.asSequence().map { it.replace('\n', ' ').trim() }.filter { it.isNotEmpty() }
+            .distinct().take(8).joinToString("｜") { if (it.length > 16) it.take(16) + "…" else it }
+        val detail = "$what、検索ワード${if (hit != null) "あり（$hit）" else "なし"}、値段の表示 ${prices}個" +
+            "（検索ワードあり＋値段 ${MIN_PRICES}個以上で検索画面）、画面の文字の例: $sample"
+        return ok to detail
     }
+
+    private fun normalize(s: String): String =
+        java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFKC).lowercase().replace(Regex("[\\s　]+"), "")
 
     private fun fleaInFront(): Boolean = ScrollService.instance?.isOtherAppInFront() == true
 
@@ -373,8 +393,10 @@ class CaptureService : Service() {
         const val STEP_WAIT_MS = 2500L
         /** 画面が切り替わってから、描画が落ち着くまで待つ時間 */
         const val SETTLE_MS = 1500L
-        /** 「戻る」を押した時の画面と、この割合以上一致すれば同じ画面と見る */
-        const val MATCH_RATIO = 0.6
+        /** 商品一覧と見る値段の表示の数 */
+        const val MIN_PRICES = 3
+        /** 値段の表示（¥1,234・￥1234・1,234円） */
+        val PRICE = Regex("[¥￥]\\s?[0-9][0-9,]*|[0-9][0-9,]*\\s?円")
         /** 浮動ボタンを消してから撮るまでの待ち */
         const val OVERLAY_HIDE_MS = 250L
         /** 念のための上限（ずっと終わらない画面への備え） */
