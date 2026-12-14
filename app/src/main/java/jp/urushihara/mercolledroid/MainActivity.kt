@@ -500,7 +500,10 @@ class MainActivity : Activity() {
             // ブラウザに「メルコレドロイドから開いた」と伝える（Chrome は同じタブを使い回す。撮影開始で同じ画面を出し直せるように）
             i.putExtra(android.provider.Browser.EXTRA_APPLICATION_ID, packageName)
             startActivity(i)
-            if (u.scheme == "https" || u.scheme == "http" || u.scheme == "intent") FleaTarget.opened(this, u)
+            if (u.scheme == "https" || u.scheme == "http" || u.scheme == "intent") {
+                FleaTarget.opened(this, u)
+                ScrollService.instance?.refresh()   // 「開く」を押した時だけ「戻る」ボタンを出す
+            }
         } catch (e: Throwable) {
             showError(e, "開けませんでした: $u")
         }
@@ -666,6 +669,9 @@ class MainActivity : Activity() {
         try {
             shownError = null
             CaptureState.starting(ShotSaver.folderLabel())
+            // 撮影が始まったら「戻る」ボタンは片付ける（写真に写らないように。撮影中は赤い「止める」）
+            FleaTarget.endViewing(this)
+            ScrollService.instance?.refresh()
             val svc = Intent(this, CaptureService::class.java)
                 .putExtra(CaptureService.EXTRA_RESULT_CODE, resultCode)
                 .putExtra(CaptureService.EXTRA_DATA, data)

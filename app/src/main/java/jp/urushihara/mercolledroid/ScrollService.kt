@@ -67,6 +67,9 @@ class ScrollService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
         val pkg = event.packageName?.toString() ?: return
+        // このアプリ自身の浮動ボタン（戻る・止める）が出た時のイベントは「前のアプリ」に数えない。
+        // 数えると、撮影開始の待ちで「フリマが前に出ていない」と見てしまう
+        if (pkg == packageName && event.className?.toString() != MainActivity::class.java.name) return
         // 通知の帯・キーボード・アプリ選択の画面等は「前のアプリ」が変わったとは見ない
         if (pkg in ignoredPackages) return
         frontPkg = pkg
@@ -278,29 +281,20 @@ class ScrollService : AccessibilityService() {
     }
 
     /**
-     * 「戻る」ボタンの表示条件（v1.0.9。変える時は README の「戻る」の項の経緯を読むこと）：
-     *  - 撮影中は出さない（赤い「止める」を優先）
-     *  - メルコレドロイドの画面が見えている間は出さない（MainActivity の onStart / onStop で決まる）
-     *  - 「フリマ画面を見ている」状態（「開く」で開始。戻るボタン・撮影の終わり・ホーム画面が HOME_END_MS 続いた時に終了）の間は、
-     *    ホーム画面以外なら出す。フリマかどうか分からない時も出す
-     *  - CHECK_MS ごとに見直し、出ているはずなのに消えていたら出し直す（画面の回転などで外へはみ出た時は位置も直す）
+     * 「戻る」ボタン（v1.1.0。変える時は README の「戻る」の項の経緯を読むこと）：
+     *  - 出すのは「開く」を押した時だけ（MainActivity.openOutside → FleaTarget.opened → refresh）
+     *  - 消すのは「戻る」を押した時（goBackToApp）と、撮影が始まる／終わる時（FleaTarget.endViewing）だけ
+     *  - どのアプリ・どの画面が前にいるかでは一切消さない（v1.0.3〜1.0.9 はこの判定で消えていた）
+     *  - CHECK_MS ごとに見直し、出ているはずなのに消えていたら出し直す（回転ではみ出た時は位置も直す）
      */
+    fun refresh() = updateBackButton()
+
     private fun updateBackButton() {
         main.post { refreshBackButton() }
     }
 
     private fun refreshBackButton() {
-        val front = frontPkg
-        val home = front != null && front in homePackages()
-        // ホーム画面が続いたら「見ている」状態を終える（「最近使ったアプリ」の画面で一瞬ホームになった時は終えない）
-        if (home) {
-            if (homeSince == 0L) homeSince = android.os.SystemClock.uptimeMillis()
-            else if (android.os.SystemClock.uptimeMillis() - homeSince >= HOME_END_MS) FleaTarget.endViewing(this)
-        } else {
-            homeSince = 0L
-        }
-        val want = !ownScreenVisible && overlay == null && !CaptureState.isActive &&
-            FleaTarget.shouldShowBack(this, front, home)
+        val want = FleaTarget.isViewing(this) && overlay == null && !CaptureState.isActive
         val b = backButton
         if (want) {
             if (b == null) addBackButton()
@@ -311,7 +305,6 @@ class ScrollService : AccessibilityService() {
         }
     }
 
-    private var homeSince = 0L
 
     private val checker = object : Runnable {
         override fun run() {
@@ -452,8 +445,6 @@ class ScrollService : AccessibilityService() {
         private const val RECENTS_GAP_MS = 450L
         /** 「戻る」ボタンを見直す間隔 */
         private const val CHECK_MS = 1000L
-        /** ホーム画面がこれだけ続いたら「フリマ画面を見ている」状態を終える */
-        private const val HOME_END_MS = 5000L
 
         private const val PREFS = "overlay"
         private const val KEY_BACK_X = "back_x"

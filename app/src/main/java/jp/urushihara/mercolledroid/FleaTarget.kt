@@ -26,7 +26,7 @@ object FleaTarget {
     private const val KEY_PKG = "pkg"
     private const val KEY_OPENER = "opener"
     private const val KEY_WAIT = "waiting_pkg"
-    private const val KEY_VIEWING = "viewing"
+    private const val KEY_VIEWING = "back_on"  // v1.1.0 で名前を変えた（古い版の状態を持ち越さない）
 
     /** フリマのアプリ（Google Play のパッケージ名） */
     val FLEA_APPS = setOf(
@@ -65,9 +65,7 @@ object FleaTarget {
      */
     fun onFront(c: Context, pkg: String, isHome: Boolean) {
         val p = prefs(c)
-        // ホーム画面が前に出ても、ここでは「見ている」状態を終えない（v1.0.9）。
-        // 「最近使ったアプリ」の画面はホームアプリが出すので、アプリの切り替えのたびに状態が切れてボタンが消えていた。
-        // ホーム画面が続いた時に終えるのは ScrollService（HOME_END_MS）
+        // ホーム画面が前に出ても「見ている」状態は終えない（v1.1.0：「戻る」ボタンを消すのは戻る・撮影の時だけ）
         if (isHome) return
         if (pkg == c.packageName || p.getString(KEY_URL, null) == null) return
         val waiting = p.getBoolean(KEY_WAIT, false)
@@ -78,16 +76,6 @@ object FleaTarget {
         e.apply()
     }
 
-    /**
-     * このアプリが前にいる時に「戻る」ボタンを出すか（v1.0.9）。
-     * 「見ている」状態の間は、このアプリとホーム画面以外なら出す（フリマか分からない時は出す方に倒す）。
-     * 前のアプリが分からない時（null）も出す。
-     */
-    fun shouldShowBack(c: Context, front: String?, isHome: Boolean): Boolean {
-        if (!isViewing(c)) return false
-        if (front == c.packageName || isHome) return false
-        return true
-    }
 
     private fun isFleaScreen(c: Context, pkg: String, opener: String?): Boolean =
         pkg in FLEA_APPS || pkg == opener || pkg == defaultBrowser(c)
