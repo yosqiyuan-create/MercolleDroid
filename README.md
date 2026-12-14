@@ -11,7 +11,7 @@
 
 ## 画面
 
-- 上の帯：「メルコレドロイド by Urushihara v1.1.0」、「更新」ボタン、「撮影開始」ボタン（撮影中は「止める」）、撮った枚数と状態
+- 上の帯：「メルコレドロイド by Urushihara v1.1.1」、「更新」ボタン、「撮影開始」ボタン（撮影中は「止める」）、撮った枚数と状態
 - ユーザー補助がオフの時だけ：「ユーザー補助：オフ」と「設定を開く」
 - その下：メルコレの画面（取り込み／照合／設定）
 - 撮影中：フリマの画面の右端に赤い**浮動ボタン**（撮った枚数と「止める」）
@@ -27,7 +27,7 @@
 ### 1. APK を取り込む
 
 タブレットのブラウザ（Chrome など）で
-<https://github.com/yosqiyuan-create/MercolleDroid/releases/latest> を開き、「Assets」の `MercolleDroid-v1.1.0.apk`（数字は版で変わります）をタップしてダウンロード → 開いて「インストール」。
+<https://github.com/yosqiyuan-create/MercolleDroid/releases/latest> を開き、「Assets」の `MercolleDroid-v1.1.1.apk`（数字は版で変わります）をタップしてダウンロード → 開いて「インストール」。
 
 - 「この提供元のアプリはインストールできません」と出たら「設定」→「この提供元のアプリを許可」をオン → 戻って「インストール」
 - Google Play プロテクトが止めたら「詳細」→「インストールする（安全でない可能性あり）」（Google Play に出していない個人用アプリのため）
@@ -90,9 +90,9 @@ Secrets の登録などは要りません。
 
 ## 新しい版の出し方
 
-1. `app/build.gradle.kts` の `appVersionName`（例 `1.1.1`）と `appVersionCode`（1 ずつ増やす）を上げる。`version.json` の `version` も同じに
+1. `app/build.gradle.kts` の `appVersionName`（例 `1.1.2`）と `appVersionCode`（1 ずつ増やす）を上げる。`version.json` の `version` も同じに
 2. `RELEASE_NOTES.md` を書き換える
-3. git up で上げる → 自動でリリース `v1.1.1` と `MercolleDroid-v1.1.1.apk` ができます（同じ版を上げ直した時は APK が差し替わります）
+3. git up で上げる → 自動でリリース `v1.1.2` と `MercolleDroid-v1.1.2.apk` ができます（同じ版を上げ直した時は APK が差し替わります）
 4. タブレットでダウンロードして**上書きインストール**（データは残ります）
 
 ## 署名キー
@@ -124,6 +124,7 @@ Secrets の登録などは要りません。
   - 決まり（漆原さん指定）：判定で消す処理は入れない。ホーム画面で出る問題は「開く」の時だけ出す事で防ぐ
 - 前のアプリの記録（撮影開始の待ちに使う）：このアプリ自身の浮動ボタンのイベントは数えない（MainActivity のイベントだけ数える）
 - 「更新」：`Updater`。api.github.com の releases/latest を見て、tag_name（v を除く）を数字で比べ、新しければ .apk の asset を PackageInstaller のセッションに流し込んで commit。確認画面は `InstallResultReceiver` が出す。REQUEST_INSTALL_PACKAGES 使用
-- 撮影開始時の画面（v1.0.8）：画面共有の許可後、`ScrollService.switchToPreviousApp` で「最近使ったアプリ」を 0.45秒あけて2回（＝1つ前のアプリへ切り替え）。アプリを起動し直さないので、開いていた検索画面がそのまま出る。`CaptureService` はフリマの画面（`FleaTarget.isFleaApp`）が前に出るのを最大4秒待ち、出なければ「開く」と同じ URL の Intent（`Browser.EXTRA_APPLICATION_ID` 付き。Chrome は同じタブ、URL を受けたフリマアプリは同じ画面）を送って最大8秒待つ。その後 2.5秒待って撮る
-  - アプリの起動 Intent（getLaunchIntentForPackage）は使わない。v1.0.3〜1.0.7 はこれでメルカリのアプリを起動し直し、トップ／登録画面が出た
+- 撮影開始時の画面（v1.1.0）：`CaptureService.bringFleaToFront`。「前に出た」＝このアプリでもホームでもないアプリが前（浮動ボタンの知らせは数えない）。起動し直さない方法から順に：①「最近使ったアプリ」2回で1つ前のアプリへ（MainActivity）→3秒 ②MainActivity を moveTaskToBack →2.5秒 ③もう一度①→3秒 ④「開く」と同じ URL を再送→8秒。全部だめならエラーで止める（違う画面は撮らない）。出たら 2.5秒待ち、もう一度確かめてから撮る
+  - アプリの起動 Intent（getLaunchIntentForPackage）は使わない。v1.0.3〜1.0.7 はこれでメルカリのトップ／登録画面が出た
+  - v1.0.8〜1.0.9 は①の後「フリマのアプリ一覧に入っているか」で判定し、外れると④の URL 再送に進んでメルカリのホーム画面を撮っていた（v1.1.0 で判定を「このアプリ・ホーム以外」にし、④を最後に回した）
 - 外部ライブラリなし

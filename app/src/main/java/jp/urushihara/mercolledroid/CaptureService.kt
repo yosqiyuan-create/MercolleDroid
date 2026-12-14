@@ -98,15 +98,15 @@ class CaptureService : Service() {
             //  1. MainActivity が「1つ前のアプリに切り替え」をしている（今開いている検索画面がそのまま出る）
             //  2. SWITCH_WAIT_MS 待ってもフリマが出なければ、「開く」の URL を開き直す（FleaTarget.bringBackIntent）
             waitFirstFrame()
-            if (FleaTarget.hasUrl(this)) {
-                if (!waitFront(SWITCH_WAIT_MS) { FleaTarget.isFleaApp(this, it) } && !stopRequested) {
-                    FleaTarget.bringBackIntent(this)?.let { i -> try { startActivity(i) } catch (_: Throwable) {} }
-                    waitFront(FRONT_WAIT_MS) { FleaTarget.isFleaApp(this, it) }
-                }
-            } else {
-                waitFront(FRONT_WAIT_MS) { ScrollService.instance?.isOtherAppInFront() == true }
-            }
+            bringFleaToFront()
+            if (stopRequested) return
             if (!sleepUnlessStopped(START_DELAY_MS)) return
+            // 描画が落ち着くまで待つ間に別の画面になっていないか、もう一度だけ確かめる
+            if (!fleaInFront()) {
+                bringFleaToFront()
+                if (stopRequested) return
+                if (!sleepUnlessStopped(START_DELAY_MS)) return
+            }
 
             CaptureState.running()
             var prev: ScreenSig? = null
@@ -199,6 +199,37 @@ class CaptureService : Service() {
             r.surface, null, handler
         )
     }
+
+    /**
+     * 撮影前に、「開く」で開いたままのフリマの画面（検索画面）を前に出す（v1.1.0）。
+     * 「前に出た」＝このアプリでもホーム画面でもないアプリが前にいる（浮動ボタンの知らせは数えない）。
+     * アプリの起動し直し（メルカリのトップ画面になる）を避けるため、起動し直さない方法から順に試す：
+     *  1. 1つ前のアプリへ切り替え（MainActivity が既に1回やっている。「最近使ったアプリ」2回）
+     *  2. メルコレドロイドの画面を後ろに下げる（moveTaskToBack）
+     *  3. もう一度「1つ前のアプリへ切り替え」
+     *  4. 最後の手段：「開く」と同じ URL を開き直す
+     * それでも出なければ、違う画面を撮らないようにエラーで止める。
+     */
+    private fun bringFleaToFront() {
+        if (fleaInFront() || waitFront(SWITCH_WAIT_MS) { fleaInFront() }) return
+        if (stopRequested) return
+
+        MainActivity.live?.let { a -> a.runOnUiThread { try { a.moveTaskToBack(true) } catch (_: Throwable) {} } }
+        if (waitFront(STEP_WAIT_MS) { fleaInFront() } || stopRequested) return
+
+        ScrollService.instance?.switchToPreviousApp()
+        if (waitFront(SWITCH_WAIT_MS) { fleaInFront() } || stopRequested) return
+
+        FleaTarget.bringBackIntent(this)?.let { i -> try { startActivity(i) } catch (_: Throwable) {} }
+        if (waitFront(FRONT_WAIT_MS) { fleaInFront() } || stopRequested) return
+
+        throw IllegalStateException(
+            "フリマの画面を前に出せませんでした（今前にあるアプリ: ${ScrollService.instance?.frontPackage() ?: "不明"}）。\n" +
+                "違う画面を撮らないように止めました。フリマの検索画面を出してから、もう一度「撮影開始」を押してください。"
+        )
+    }
+
+    private fun fleaInFront(): Boolean = ScrollService.instance?.isOtherAppInFront() == true
 
     /** 前のアプリが ok になるまで待つ（最大 ms）。なれば true */
     private fun waitFront(ms: Long, ok: (String?) -> Boolean): Boolean {
@@ -312,7 +343,9 @@ class CaptureService : Service() {
         /** フリマの画面が前に出るのを待つ上限 */
         const val FRONT_WAIT_MS = 8000L
         /** 「1つ前のアプリに切り替え」でフリマが出るのを待つ上限（出なければ URL を開き直す） */
-        const val SWITCH_WAIT_MS = 4000L
+        const val SWITCH_WAIT_MS = 3000L
+        /** 「後ろに下げる」の後に待つ上限 */
+        const val STEP_WAIT_MS = 2500L
         /** 浮動ボタンを消してから撮るまでの待ち */
         const val OVERLAY_HIDE_MS = 250L
         /** 念のための上限（ずっと終わらない画面への備え） */

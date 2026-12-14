@@ -77,6 +77,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        live = this
         setContentView(buildUi())
         App.takeCrash(this)?.let { shownError = it }
         setUpWeb()
@@ -128,6 +129,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (live === this) live = null
         try { web.destroy() } catch (_: Throwable) {}
         super.onDestroy()
     }
@@ -693,6 +695,8 @@ class MainActivity : Activity() {
 
     companion object {
         @Volatile var current: MainActivity? = null
+        /** 画面が作られてから壊れるまでの間のこの画面（撮影開始で後ろに下げる時に使う） */
+        @Volatile var live: MainActivity? = null
 
         const val MERCOLLE_HOST = "yosqiyuan-create.github.io"
         const val MERCOLLE_PATH = "/mercolle"
