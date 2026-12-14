@@ -98,6 +98,8 @@ object FleaTarget {
 
     fun hasUrl(c: Context): Boolean = prefs(c).getString(KEY_URL, null) != null
 
+    fun url(c: Context): String? = prefs(c).getString(KEY_URL, null)
+
     /** そのアプリがフリマの画面か（撮影開始の待ちに使う） */
     fun isFleaApp(c: Context, pkg: String?): Boolean =
         pkg != null && pkg != c.packageName && isFleaScreen(c, pkg, prefs(c).getString(KEY_OPENER, null))

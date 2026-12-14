@@ -200,35 +200,29 @@ class CaptureService : Service() {
      *  - 値段（¥1,234 や 1,234円）が MIN_PRICES 個以上出ている＝商品一覧
      * の両方を満たす事。画面の文字はユーザー補助で読む（この確認の時だけ。保存も送信もしない）。
      * v1.1.2 の「画面の指紋の一致率」は、端末の画面の撮り方の違いで 0% になり使えなかったのでやめた。
-     * 起動し直す方法（アプリの起動・URL の開き直し）は使わない（メルカリのホーム等、別の画面になるため）。
-     * 試す順：
-     *  1. 1つ前のアプリへ切り替え（MainActivity が撮影開始の直後に「最近使ったアプリ」2回で実行済み）
-     *  2. メルコレドロイドの画面を後ろに下げる（moveTaskToBack）
-     *  3. もう一度「1つ前のアプリへ切り替え」
-     * どれでも確かめられなければ、撮影を始めずに止め、理由（何の画面が出ていたか）をエラー全文に書く。
+     * 前に出し方（v1.1.4）：「開く」と同じ URL をもう一度渡す（MainActivity が撮影開始の直後に1回、ここで出し直し）。
+     * アプリの起動 Intent（メルカリのトップ／登録画面になる）と「最近使ったアプリ」2回（Facebook 等が出た）は使わない。
+     * 関係ないアプリが出ても無視して出し直す。ROUNDS 回出し直しても確かめられなければ、撮影を始めずに止め、
+     * 理由（何の画面が出ていたか）をエラー全文に書く。
      */
     private fun bringFleaToFront() {
         val ref = ScrollService.fleaRef
         val words = FleaTarget.keywords(this)
         val log = StringBuilder()
-        val steps = listOf<Pair<String, () -> Unit>>(
-            "1つ前のアプリへ切り替え（撮影開始の直後）" to {},
-            "メルコレドロイドの画面を後ろに下げる" to {
-                MainActivity.live?.let { a -> a.runOnUiThread { try { a.moveTaskToBack(true) } catch (_: Throwable) {} } }
-                Unit
-            },
-            "1つ前のアプリへ切り替え（もう一度）" to { ScrollService.instance?.switchToPreviousApp(); Unit },
-        )
-        for ((name, act) in steps) {
+        for (round in 1..ROUNDS) {
             if (stopRequested) return
-            act()
+            val name = if (round == 1) "「開く」の検索画面を出す（撮影開始の直後）" else "「開く」の検索画面を出し直す（${round}回目）"
+            if (round > 1) {
+                // 関係ないアプリ（Facebook 等）が出ていても無視して、検索画面を出し直す
+                FleaTarget.bringBackIntent(this)?.let { i -> try { startActivity(i) } catch (_: Throwable) {} }
+            }
             waitFront(SWITCH_WAIT_MS) { fleaInFront() }
-            if (!sleepUnlessStopped(SETTLE_MS)) return
-            // 読み込みが遅い時のため、同じ画面で少し間をあけて2回まで見る
-            var res = checkScreen(words)
-            if (!res.first && fleaInFront()) {
+            // 読み込みに時間がかかるので、少し間をあけて何回か見る
+            var res: Pair<Boolean, String> = false to "（見ていない）"
+            for (look in 1..LOOKS) {
                 if (!sleepUnlessStopped(SETTLE_MS)) return
                 res = checkScreen(words)
+                if (res.first) break
             }
             log.append("・").append(name).append(" → ").append(res.second).append('\n')
             if (res.first) return
@@ -238,6 +232,7 @@ class CaptureService : Service() {
         throw IllegalStateException(
             "検索画面が前に出ているのを確かめられなかったので、撮影を始めずに止めました。\n" +
                 "検索ワード：${if (words.isEmpty()) "不明" else words.joinToString("／")}\n" +
+                "開いた URL：${FleaTarget.url(this) ?: "不明"}\n" +
                 refText + "\n" + log.toString()
         )
     }
@@ -395,6 +390,10 @@ class CaptureService : Service() {
         const val SETTLE_MS = 1500L
         /** 商品一覧と見る値段の表示の数 */
         const val MIN_PRICES = 3
+        /** 検索画面を出す回数（1回目＋出し直し） */
+        const val ROUNDS = 3
+        /** 1回出すごとに画面を見る回数（SETTLE_MS おき） */
+        const val LOOKS = 3
         /** 値段の表示（¥1,234・￥1234・1,234円） */
         val PRICE = Regex("[¥￥]\\s?[0-9][0-9,]*|[0-9][0-9,]*\\s?円")
         /** 浮動ボタンを消してから撮るまでの待ち */

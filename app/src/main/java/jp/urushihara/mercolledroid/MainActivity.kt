@@ -58,6 +58,8 @@ class MainActivity : Activity() {
 
     private var pendingStart = false
     private var shownError: String? = null
+    /** 「閉じる」で閉じた撮影のエラー（同じエラーをもう一度出さないため。v1.1.4） */
+    private var dismissedError: String? = null
 
     private var fileCallback: ValueCallback<Array<Uri>>? = null
 
@@ -252,7 +254,12 @@ class MainActivity : Activity() {
             setTextColor(Color.rgb(183, 28, 28))
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         errHead.addView(smallButton("全文をコピー").apply { setOnClickListener { copyError() } })
-        errHead.addView(smallButton("閉じる").apply { setOnClickListener { shownError = null; render() } })
+        errHead.addView(smallButton("閉じる").apply { setOnClickListener {
+            // 撮影のエラーは CaptureState に残っているので、閉じた物として覚えておかないと render で出し直してしまう
+            if (shownError != null && shownError == CaptureState.error) dismissedError = shownError
+            shownError = null
+            render()
+        } })
         errorBox.addView(errHead)
         errorText = TextView(this).apply {
             setTextIsSelectable(true)
@@ -300,7 +307,7 @@ class MainActivity : Activity() {
 
         a11yRow.visibility = if (ScrollService.isEnabled(this)) View.GONE else View.VISIBLE
 
-        st.error?.let { if (it != shownError && st.phase == CaptureState.Phase.ERROR) shownError = it }
+        st.error?.let { if (it != shownError && it != dismissedError && st.phase == CaptureState.Phase.ERROR) shownError = it }
         val err = shownError
         errorBox.visibility = if (err == null) View.GONE else View.VISIBLE
         errorText.text = err ?: ""
@@ -686,15 +693,18 @@ class MainActivity : Activity() {
                 .putExtra(CaptureService.EXTRA_RESULT_CODE, resultCode)
                 .putExtra(CaptureService.EXTRA_DATA, data)
             startForegroundService(svc)
-            // 「開く」で開いたフリマの画面（いま開いたままの検索画面）を前に出す。撮影はその画面で進む。
-            //  - まず「最近使ったアプリ」を2回押すのと同じ操作で、1つ前のアプリ（＝戻るボタンで離れたフリマ）に切り替える。
-            //    アプリを起動し直さないので、検索画面のまま出る（v1.0.3〜1.0.7 はアプリの起動 Intent を送っていて、
-            //    メルカリのアプリではトップ／登録画面が出てしまった）
-            //  - 出なかった時は CaptureService が「開く」の URL を開き直す（FleaTarget.bringBackIntent）
+            // 「開く」で開いた検索画面を前に出す（v1.1.4）。撮影はその画面で進む。
+            //  - 「開く」と同じ URL を同じ形でもう一度渡す（FleaTarget.bringBackIntent）。
+            //    メルカリ等のアプリはその検索画面を出し、Chrome は「開く」と同じタブで検索画面を出す。
+            //  - 「最近使ったアプリ」2回の切り替え（v1.0.8〜1.1.3）は、端末によって1つ前ではないアプリ
+            //    （Facebook 等）が出たのでやめた。アプリの起動 Intent（トップ／登録画面になる）も使わない。
             //  - 「開く」をまだ使っていない時は、今までどおりこの画面を後ろに下げるだけ
-            val a11y = ScrollService.instance
-            if (FleaTarget.hasUrl(this) && a11y != null) a11y.switchToPreviousApp()
-            else moveTaskToBack(true)
+            val back = FleaTarget.bringBackIntent(this)
+            var shown = false
+            if (back != null) {
+                try { startActivity(back); shown = true } catch (_: Throwable) {}
+            }
+            if (!shown) moveTaskToBack(true)
         } catch (e: Throwable) {
             CaptureState.failed(App.fullText(e, "撮影を始められませんでした"))
             showError(e, "撮影を始められませんでした")
