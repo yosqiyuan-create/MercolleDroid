@@ -141,6 +141,10 @@ object Collector {
                         "(通常$normal 売切$sold オク$auc) 未取出${pr.missed.size} 新規$nNew 重複$nDup 除外$nEx 計${CollectState.count()}"
                 )
                 pr.missed.take(3).forEach { CollectState.log("未取出 ${it.take(160)}") }
+                // v1.2.6 取れなかった1つ目は、後ろの方の文字を文字コードでも出す（目に見えない文字や変わった ￥ を確かめる用）
+                pr.missed.firstOrNull()?.let { m -> CollectState.log("未取出の文字コード " + m.takeLast(14).map { "%04X".format(it.code) }.joinToString(" ")) }
+                // 最初の読みでは、商品カードの文字の例を5つまで出す（画面の文字の形・売り切れの表し方を確かめる用）
+                if (round == 1) pr.samples.forEach { CollectState.log("カード例 ${it.take(200)}") }
                 // v1.2.5 1件も取れなかった時は画面の文字数を出す（アプリの画面の形が違う時に「戻る」長押しで確かめる目安）
                 if (pr.items.isEmpty()) CollectState.log("取れず 文字${rr.nodes.size} 見える${visibleCount(rr)} カード${pr.cards} 窓${rr.windows.size}")
                 // v1.2.4 売り切れの読み取り漏れを確かめる用：画面の中の「売り切れ」表示の数と、売り切れの印を付けた数

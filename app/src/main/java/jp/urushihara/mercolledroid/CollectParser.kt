@@ -64,6 +64,8 @@ class ParsedRead(
     val soldOutside: Int = 0,
     /** 「売り切れ」表示があるのに売り切れの印が付かなかったカードの文字（確かめる用） */
     val soldMissed: List<String> = emptyList(),
+    /** v1.2.6 商品カードの文字の例（最初の読みでログに出し、画面の文字の形を確かめる用） */
+    val samples: List<String> = emptyList(),
     /** 除外した物（ヤフーフリマのヤフオク差し込み、ヤフオクの製品カタログ欄など）。重複を除くための鍵 */
     val excluded: List<String>,
     /** 件数表示など（ログに出す） */
@@ -93,6 +95,18 @@ object CollectParser {
 
     fun price(s: String): Int? = s.replace(",", "").toIntOrNull()
 
+    private val INVISIBLE = Regex("[\\u00AD\\u034F\\u061C\\u115F\\u1160\\u17B4\\u17B5\\u180E\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\uFE00-\\uFE0F\\uFEFF]")
+    private val ODD_SPACE = Regex("[\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000\\t\\r\\n]+")
+    /** 「10%OFF」等の割引表示（値段の前に付く。値段でも商品名でもない） */
+    private val DISCOUNT = Regex("[0-9]+\\s?[%％]\\s?(OFF|Off|off|ＯＦＦ|オフ|引き?)")
+
+    /**
+     * v1.2.6 読んだ文字を整える：目に見えない文字（メルカリのアプリは「￥」と数字の間等に入る）を取り、
+     * 変わった空白をふつうの空白に、「10%OFF」を落とす
+     */
+    fun clean(raw: String): String =
+        raw.replace(INVISIBLE, "").replace(ODD_SPACE, " ").replace(DISCOUNT, " ").replace(Regex(" {2,}"), " ").trim()
+
     fun parse(nodes: List<RNode>, site: Site, closed: Boolean): ParsedRead {
         val items = ArrayList<Item>()
         val excluded = ArrayList<String>()
@@ -103,7 +117,7 @@ object CollectParser {
         var solo = 0
         for (n in nodes) {
             if (n.kind == "ヒント") continue
-            val t = n.text.replace(Regex("[\\r\\n]+"), " ").trim()
+            val t = clean(n.text)
             if (t.isEmpty()) continue
             COUNT_NOTE.find(t)?.let { notes += it.value.trim() }
             val g = if (n.card != 0) "c${n.card}" else "s${solo++}"
@@ -145,7 +159,9 @@ object CollectParser {
                 if (nm == null || "売り切れ" !in nm.mark) soldMissed += j
             }
         }
-        return ParsedRead(items, cards, missed, excluded = excluded, notes = notes.toList(), soldShown = soldShown, soldOutside = soldOutside, soldMissed = soldMissed)
+        return ParsedRead(items, cards, missed, excluded = excluded, notes = notes.toList(), soldShown = soldShown, soldOutside = soldOutside, soldMissed = soldMissed,
+            samples = groups.filterKeys { it.startsWith("c") }.values.map { it.joinToString(" | ") }
+                .filter { PRICE.containsMatchIn(it) || BARE_IN.containsMatchIn(it) }.take(5))
     }
 
     private val BARE = Regex("^[0-9]{1,3}(,[0-9]{3})+$")
