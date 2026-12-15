@@ -22,7 +22,9 @@ object Collector {
     @Volatile private var stopReq = false
 
     private const val NO_NEW_LIMIT = 3
-    private const val WAIT_AFTER_SCROLL_MS = 1300L
+    /** スクロールの後、新しい商品が出るまで待つ最長（v1.2.3） */
+    private const val WAIT_NEW_MAX_MS = 3000L
+    private const val POLL_MS = 400L
     private const val WAIT_AFTER_PAGE_MS = 3500L
     private const val MAX_ROUNDS = 3000
     private const val MAX_PAGES = 200
@@ -59,15 +61,33 @@ object Collector {
 
     private fun visibleCount(rr: ScrollService.ReadResult) = rr.nodes.count { it.visible }
 
-    /** スクロールのやり方（効いた物を次から先に使う） */
-    private val MOVES = listOf("次へスクロール", "スワイプ6割", "スワイプ8.5割", "はじく")
+    /**
+     * スクロールのやり方（v1.2.3。効いた物を次から先に使う）。
+     * スワイプは左寄り（浮動ボタンは右端）、縦は高さの8割→3割を600ミリ秒が基本。動かなければ位置・距離・速さを変える
+     */
+    private val MOVES = listOf(
+        "スワイプ 横35% 80→30% 600ms",
+        "次へスクロール 1番大きい部品",
+        "スワイプ 横45% 85→25% 900ms",
+        "次へスクロール 2番目の部品",
+        "スワイプ 横30% 70→35% 400ms",
+        "次へスクロール 3番目の部品",
+        "はじく 横40% 80→20% 200ms",
+    )
 
     private fun doMove(svc: ScrollService, i: Int): Boolean = when (i) {
-        0 -> svc.scrollForward()
-        1 -> svc.swipeUpBlocking(0.6f)
-        2 -> svc.swipeUpBlocking(0.85f)
-        else -> svc.flingUp()
+        0 -> svc.swipe(0.35f, 0.80f, 0.30f, 600, true)
+        1 -> svc.scrollForwardAt(0)
+        2 -> svc.swipe(0.45f, 0.85f, 0.25f, 900, true)
+        3 -> svc.scrollForwardAt(1)
+        4 -> svc.swipe(0.30f, 0.70f, 0.35f, 400, true)
+        5 -> svc.scrollForwardAt(2)
+        else -> svc.swipe(0.40f, 0.80f, 0.20f, 200, false)
     }
+
+    /** まだ取っていない商品の数（スクロールで新しい商品が出たかを見る） */
+    private fun unseen(rr: ScrollService.ReadResult, site: Site, closed: Boolean, seen: Set<String>): Int =
+        CollectParser.parse(rr.nodes, site, closed).items.map { it.key }.distinct().count { it !in seen }
 
     private fun run(svc: ScrollService, site: Site, closed: Boolean) {
         var reason = ""
@@ -127,37 +147,46 @@ object Collector {
                 if (round >= MAX_ROUNDS || System.currentTimeMillis() - t0 > MAX_MS) { reason = "上限"; break }
                 if (stopReq) { reason = "止める"; break }
 
-                // 画面が動いた上で新規が3回続けて出なかった、または画面がもう動かない（一番下）
-                var atEnd = noNew >= NO_NEW_LIMIT
-                if (!atEnd) {
-                    // スクロールして、前後の読みで画面が動いたか確かめる。動かなければやり方を変えて試す
+                // 画面が動いた上で新規が3回続けて出なかったら最後。画面が動かせなかった時は最後とは言わない（v1.2.3）
+                val noMoreNew = noNew >= NO_NEW_LIMIT
+                var stuck = false
+                if (!noMoreNew) {
+                    // スクロールして、画面が動いたか（見えている文字と位置が変わったか、新しい商品が出たか）を確かめる。
+                    // 新しい商品が出るまで最大3秒待ち、出たらすぐ次を読む。動かなければやり方を変えて試す
                     val before = sig(rr)
                     val beforeN = rr.nodes.size
                     var moved = false
                     for (t in 0 until MOVES.size) {
                         if (stopReq) break
                         val i = (preferred + t) % MOVES.size
+                        val ev0 = svc.scrolledEvents
                         val accepted = doMove(svc, i)
-                        sleepUnlessStopped(WAIT_AFTER_SCROLL_MS)
-                        val after = svc.readNodes(READ_MAX_NODES)
-                        if (sig(after) != before) {
-                            CollectState.log("スクロール ${MOVES[i]} 文字$beforeN→${after.nodes.size}")
-                            rr = after
+                        val waitStart = System.currentTimeMillis()
+                        var after: ScrollService.ReadResult
+                        var fresh: Int
+                        var changed: Boolean
+                        do {
+                            sleepUnlessStopped(POLL_MS)
+                            after = svc.readNodes(READ_MAX_NODES)
+                            fresh = unseen(after, site, closed, seen)
+                            changed = sig(after) != before
+                        } while (!stopReq && fresh == 0 && System.currentTimeMillis() - waitStart < WAIT_NEW_MAX_MS)
+                        val waited = System.currentTimeMillis() - waitStart
+                        val ev = svc.scrolledEvents - ev0
+                        rr = after
+                        if (changed || fresh > 0) {
+                            CollectState.log("スクロール ${MOVES[i]} 動いた 文字$beforeN→${after.nodes.size} 新しい商品$fresh 待ち${waited}ms 通知$ev")
                             preferred = i
                             moved = true
                             everMoved = true
                             break
                         }
-                        CollectState.log("スクロール ${MOVES[i]} 動かず${if (accepted) "" else "(受け付けず)"} 文字$beforeN→${after.nodes.size}")
-                        rr = after
+                        CollectState.log("スクロール ${MOVES[i]} 動かず${if (accepted) "" else "(受け付けず)"} 文字$beforeN→${after.nodes.size} 新しい商品0 待ち${waited}ms 通知$ev")
                     }
                     if (stopReq) { reason = "止める"; break }
-                    if (!moved) {
-                        if (!everMoved) { reason = "スクロール不可"; break }
-                        atEnd = true
-                    }
+                    if (moved) continue
+                    stuck = true
                 }
-                if (!atEnd) continue
 
                 // 次のページへ（前のページで1件も増えなかった時は進まない）
                 if (site.paged && page < MAX_PAGES && !(page > 1 && newSincePage == 0)) {
@@ -174,7 +203,7 @@ object Collector {
                         continue
                     } else CollectState.log("次のページ 押せず「${next.text}」")
                 }
-                reason = if (noNew >= NO_NEW_LIMIT) "最後(新規なし${NO_NEW_LIMIT}回)" else "最後(一番下)"
+                reason = if (stuck) "スクロール不可" else "最後(新規なし${NO_NEW_LIMIT}回)"
                 break
             }
         } catch (t: Throwable) {

@@ -68,7 +68,12 @@ class ScrollService : AccessibilityService() {
         super.onDestroy()
     }
 
+    /** v1.2.3 他のアプリの画面がスクロールした通知の数（収集でスクロールが効いたかの目安） */
+    @Volatile var scrolledEvents = 0
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event?.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED && event.packageName?.toString() != packageName) scrolledEvents++
+        // 「戻る」・撮影の判定は今までどおり画面が切り替わった通知だけを見る
         if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
         val pkg = event.packageName?.toString() ?: return
         // このアプリ自身の浮動ボタン（戻る・止める）が出た時のイベントは「前のアプリ」に数えない。
@@ -120,6 +125,71 @@ class ScrollService : AccessibilityService() {
         val hold = Path().apply { moveTo(x, endY); lineTo(x, endY + 1f) }
         val second = first.continueStroke(hold, 0, 350, false)
         return dispatchAndWait(second)
+    }
+
+    /** v1.2.3 ユーザー補助が覚えている古い画面の文字を捨てる（Android 13 以降） */
+    fun freshen() {
+        try { if (Build.VERSION.SDK_INT >= 33) clearCache() } catch (_: Throwable) {}
+    }
+
+    /**
+     * v1.2.3 収集用のスワイプ。横は画面幅の [xFrac]、縦は [y0]→[y1]（画面の高さの割合）を [ms] ミリ秒でなぞる。
+     * [hold] なら最後に指を少し止めて慣性で流れないようにする。なぞる間は浮動ボタンを隠す（ジェスチャーが吸われないように）。
+     */
+    fun swipe(xFrac: Float, y0: Float, y1: Float, ms: Long, hold: Boolean): Boolean {
+        val (w, h) = screenSize()
+        val x = w * xFrac
+        setOverlayVisibleBlocking(false)
+        try {
+            val path = Path().apply { moveTo(x, h * y0); lineTo(x, h * y1) }
+            if (!hold) return dispatchAndWait(GestureDescription.StrokeDescription(path, 0, ms))
+            val first = GestureDescription.StrokeDescription(path, 0, ms, true)
+            if (!dispatchAndWait(first)) return false
+            val stay = Path().apply { moveTo(x, h * y1); lineTo(x, h * y1 + 1f) }
+            return dispatchAndWait(first.continueStroke(stay, 0, 250, false))
+        } finally {
+            setOverlayVisibleBlocking(true)
+        }
+    }
+
+    /** v1.2.3 スクロールできる部品の数（大きい順に [scrollForwardAt] で選ぶ） */
+    fun scrollablesBySize(): List<android.view.accessibility.AccessibilityNodeInfo> {
+        val out = ArrayList<Pair<Long, android.view.accessibility.AccessibilityNodeInfo>>()
+        val r = android.graphics.Rect()
+        try {
+            freshen()
+            val roots = ArrayList<android.view.accessibility.AccessibilityNodeInfo>()
+            for (w in windows) {
+                if (w.type != android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                val root = w.root ?: continue
+                if (root.packageName?.toString() == packageName) continue
+                roots += root
+            }
+            if (roots.isEmpty()) rootInActiveWindow?.let { if (it.packageName?.toString() != packageName) roots += it }
+            val stack = ArrayDeque<android.view.accessibility.AccessibilityNodeInfo>()
+            roots.forEach { stack.addLast(it) }
+            var seen = 0
+            while (stack.isNotEmpty() && seen < 20000) {
+                val n = stack.removeLast()
+                seen++
+                if (n.isScrollable && n.isVisibleToUser &&
+                    n.actionList.any { it.id == android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD }
+                ) {
+                    n.getBoundsInScreen(r)
+                    out += r.width().toLong() * r.height().toLong() to n
+                }
+                for (k in 0 until n.childCount) n.getChild(k)?.let { stack.addLast(it) }
+            }
+        } catch (_: Throwable) {
+        }
+        return out.sortedByDescending { it.first }.map { it.second }
+    }
+
+    /** v1.2.3 大きい順で [k] 番目のスクロール部品を「次へスクロール」。無ければ false */
+    fun scrollForwardAt(k: Int): Boolean = try {
+        scrollablesBySize().getOrNull(k)?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) == true
+    } catch (_: Throwable) {
+        false
     }
 
     /** v1.2.1 指ではじく（速く短くなぞって離す。慣性で大きく進む）。スクロールが効かない時の最後の手 */
@@ -683,6 +753,8 @@ class ScrollService : AccessibilityService() {
      * どのスレッドから呼んでもよい。読めた物は返すだけで、保存も送信もしない。
      */
     fun readNodes(maxNodes: Int = DUMP_MAX_NODES): ReadResult {
+        // v1.2.3 古い読み（キャッシュ）を捨ててから読む
+        freshen()
         val roots = ArrayList<Pair<String, android.view.accessibility.AccessibilityNodeInfo>>()
         try {
             for (w in windows) {

@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- スクロールのジェスチャー・浮動ボタンと、撮影開始の時に「検索画面が出ているか」を確かめるために使う。
-     画面の文字を読むのはその確認の時だけ（検索ワードと値段の表示があるか）。保存も送信もしない -->
+     画面の文字を読むのは撮影開始の確認・「戻る」長押し・収集の時だけ。保存も送信もしない。
+     v1.2.3：画面の中身の変化（スクロール等）の通知も受ける。受けないと読み直しても古い文字が返り、スクロールが「動かず」に見えた -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeViewScrolled|typeWindowsChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:accessibilityFlags="flagIncludeNotImportantViews|flagRetrieveInteractiveWindows"
     android:canPerformGestures="true"
