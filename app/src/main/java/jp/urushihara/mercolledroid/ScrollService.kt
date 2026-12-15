@@ -215,22 +215,60 @@ class ScrollService : AccessibilityService() {
         return out
     }
 
-    /** v1.2.12 押せる部品を押す（押せなければ位置を指で押す） */
+    /** v1.2.16 押した位置（ログ用）。部品の中の左から何%・上から何% */
+    @Volatile var lastTapDesc: String = ""
+
+    /**
+     * v1.2.16 部品の範囲の中で、毎回違う所を指で押す（真ん中の同じ一点を押さない）。
+     * 範囲の外を押さないように、縁から18%内側に収める。[avoid] の四角（中の別のボタン）は押さない。
+     * 部品の大部分が画面に見えていない時は押さずに false（呼ぶ側で ACTION_CLICK に回す）。
+     */
+    fun tapInside(left: Int, top: Int, right: Int, bottom: Int, avoid: List<android.graphics.Rect> = emptyList()): Boolean {
+        val (w, h) = screenSize()
+        val vis = android.graphics.Rect(left, top, right, bottom)
+        val full = vis.width().toLong() * vis.height()
+        if (full <= 0 || !vis.intersect((h * 0.03f).toInt().let { android.graphics.Rect(0, it, w, h - (h * 0.04f).toInt()) })) return false
+        if (vis.width().toLong() * vis.height() < full * 0.6) return false
+        val mx = vis.width() * 0.18f
+        val my = vis.height() * 0.18f
+        var x = 0f; var y = 0f
+        var ok = false
+        for (t in 0 until 30) {
+            x = vis.left + mx + (Math.random() * (vis.width() - 2 * mx)).toFloat()
+            y = vis.top + my + (Math.random() * (vis.height() - 2 * my)).toFloat()
+            if (avoid.none { r -> x >= r.left - 16 && x <= r.right + 16 && y >= r.top - 16 && y <= r.bottom + 16 }) { ok = true; break }
+        }
+        if (!ok) return false
+        // 指は完全には止まらない：押している間に1〜3px ずれる（部品の中のまま）
+        val x2 = (x + (Math.random() * 6 - 3).toFloat()).coerceIn(vis.left + 1f, vis.right - 1f)
+        val y2 = (y + (Math.random() * 6 - 3).toFloat()).coerceIn(vis.top + 1f, vis.bottom - 1f)
+        lastTapDesc = "押した所 部品の左から${((x - left) * 100 / (right - left)).toInt()}% 上から${((y - top) * 100 / (bottom - top)).toInt()}%"
+        setOverlayVisibleBlocking(false)
+        try {
+            val path = Path().apply { moveTo(x, y); lineTo(x2, y2) }
+            return dispatchAndWait(GestureDescription.StrokeDescription(path, 0, 50L + (Math.random() * 110).toLong()))
+        } finally {
+            setOverlayVisibleBlocking(true)
+        }
+    }
+
+    /** v1.2.12 押せる部品を押す。v1.2.16 から範囲の中の毎回違う所を指で押す（見えていない時だけ ACTION_CLICK） */
     fun clickClk(c: Clk): Boolean {
+        lastTapDesc = ""
         try {
             c.ref.refresh()
-            if (c.ref.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)) return true
             val r = android.graphics.Rect()
             c.ref.getBoundsInScreen(r)
-            val (w, h) = screenSize()
-            if (r.width() > 0 && r.height() > 0 && r.centerX() in 1 until w && r.centerY() in 1 until h) {
-                val path = Path().apply { moveTo(r.exactCenterX(), r.exactCenterY()) }
-                return dispatchAndWait(GestureDescription.StrokeDescription(path, 0, 60L + (Math.random() * 80).toLong()))
-            }
+            if (c.ref.isVisibleToUser && tapInside(r.left, r.top, r.right, r.bottom)) return true
+            lastTapDesc = "部品を直接押した"
+            if (c.ref.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)) return true
         } catch (_: Throwable) {
         }
         return false
     }
+
+    /** v1.2.16 端末の「戻る」 */
+    fun pressBack(): Boolean = try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Throwable) { false }
 
     /** v1.2.3 スクロールできる部品の数（大きい順に [scrollForwardAt] で選ぶ） */
     fun scrollablesBySize(): List<android.view.accessibility.AccessibilityNodeInfo> {
@@ -800,8 +838,12 @@ class ScrollService : AccessibilityService() {
         }
     }
 
-    /** v1.2.0 読んだ文字の部品（「次のページ」等）を押す。押せる親まで上る。だめなら画面上の位置を指で押す */
+    /**
+     * v1.2.0 読んだ文字の部品（「次のページ」等）を押す。押せる親まで上る。
+     * v1.2.16 から押せる部品の範囲の中の毎回違う所を指で押す。画面に見えていない時だけ ACTION_CLICK
+     */
     fun clickNode(rn: RNode): Boolean {
+        lastTapDesc = ""
         val n = rn.ref as? android.view.accessibility.AccessibilityNodeInfo ?: return false
         try {
             n.refresh()
@@ -810,17 +852,15 @@ class ScrollService : AccessibilityService() {
             n.refresh()
             var c: android.view.accessibility.AccessibilityNodeInfo? = n
             var depth = 0
-            while (c != null && depth < 8) {
-                if (c.isClickable && c.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)) return true
-                c = c.parent
-                depth++
-            }
+            while (c != null && depth < 8 && !c.isClickable) { c = c.parent; depth++ }
+            val target = if (c != null && c.isClickable) c else n
+            target.refresh()
             val r = android.graphics.Rect()
-            n.getBoundsInScreen(r)
-            val (w, h) = screenSize()
-            if (r.width() > 0 && r.height() > 0 && r.centerX() in 1 until w && r.centerY() in 1 until h) {
-                val path = Path().apply { moveTo(r.exactCenterX(), r.exactCenterY()) }
-                return dispatchAndWait(GestureDescription.StrokeDescription(path, 0, 80))
+            target.getBoundsInScreen(r)
+            if (target.isVisibleToUser && tapInside(r.left, r.top, r.right, r.bottom)) return true
+            if (c != null && c.isClickable && c.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)) {
+                lastTapDesc = "部品を直接押した"
+                return true
             }
         } catch (_: Throwable) {
         }

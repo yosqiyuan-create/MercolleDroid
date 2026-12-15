@@ -409,7 +409,7 @@ object Collector {
 
     private fun clickLog(svc: ScrollService, c: ScrollService.Clk, what: String): Boolean {
         val ok = svc.clickClk(c)
-        CollectState.log("切り替え $what を押した ${c.describe()}${if (ok) "" else " (押せず)"}")
+        CollectState.log("切り替え $what を押した ${c.describe()} ${svc.lastTapDesc}${if (ok) "" else " (押せず)"}")
         return ok
     }
 
@@ -471,6 +471,111 @@ object Collector {
     /** まだ取っていない商品の数（スクロールで新しい商品が出たかを見る） */
     private fun unseen(rr: ScrollService.ReadResult, site: Site, closed: Boolean, seen: Set<String>): Int =
         CollectParser.parse(rr.nodes, site, closed).items.map { it.key }.distinct().count { it !in seen }
+
+    // ---------- v1.2.16 たまに商品を1つ開いて少し見て戻る ----------
+    private var forwardSincePeek = 0
+    private var needPeek = 0
+    private var lastPeekName = ""
+    private var lastPeekWait = 0L
+    /** 商品カードの中でも押さない物（念のため） */
+    private val PEEK_NG = Regex("購入|カートに|いいね|コメント|お気に入り|フォロー|入札|オファー|値下げ")
+
+    private fun peekCount(svc: ScrollService, c: Ctx): Int {
+        val rr = svc.readNodes(READ_MAX_NODES)
+        return CollectParser.parse(rr.nodes, c.site, c.closed).items.count { it.key in c.seen }
+    }
+
+    /**
+     * 下へ何回か（毎回違う回数）進んだら、時々、画面の商品を1つ（毎回違う物）指で押して開き、
+     * 数秒〜数十秒（毎回違う時間）見て、端末の「戻る」で検索結果へ帰る。
+     * 商品ページの中は押さない（見る間に縦になぞってスクロールするだけ。指を大きく動かすので押した事にはならない）。
+     * 戻り値：null＝開かなかった、""＝開いて戻った、それ以外＝止める理由
+     */
+    private fun maybePeek(svc: ScrollService, c: Ctx, pr: ParsedRead): String? {
+        if (needPeek == 0) needPeek = rl(5, 16).toInt()
+        if (forwardSincePeek < needPeek) return null
+        if (rnd.nextDouble() < 0.35) return null  // 回数が来ても開かない時もある
+        forwardSincePeek = 0
+        needPeek = rl(5, 16).toInt()
+        val (w, h) = svc.screenSize()
+        val names = pr.items.map { CollectParser.clean(it.name).take(8) }.filter { it.length >= 4 }.distinct()
+        if (names.isEmpty()) return null
+        val list = svc.clickables()
+        val cards = list.filter { k ->
+            val all = CollectParser.clean(k.all)
+            k.visible && k.right - k.left > w * 0.15 && k.bottom - k.top > h * 0.06 &&
+                k.top > h * 0.12 && k.bottom < h * 0.92 &&
+                PRICE_IN.containsMatchIn(all) && !PEEK_NG.containsMatchIn(all) &&
+                names.any { it in all } && !(lastPeekName.isNotEmpty() && lastPeekName in all)
+        }
+        if (cards.isEmpty()) { CollectState.log("商品を開く 開ける商品なし"); return null }
+        val k = cards[rnd.nextInt(cards.size)]
+        val kName = names.firstOrNull { it in CollectParser.clean(k.all) } ?: ""
+        val area = (k.right - k.left).toLong() * (k.bottom - k.top)
+        // カードの中の小さいボタン（いいね等）は押さない
+        val avoid = list.filter { o ->
+            o !== k && o.left >= k.left && o.right <= k.right && o.top >= k.top && o.bottom <= k.bottom &&
+                (o.right - o.left).toLong() * (o.bottom - o.top) < area * 0.15
+        }.map { android.graphics.Rect(it.left, it.top, it.right, it.bottom) }
+        val beforeSeen = pr.items.count { it.key in c.seen }
+        val beforeSig = sig(svc.readNodes(READ_MAX_NODES))
+        // 押す前に少し迷う
+        sleepUnlessStopped(rl(400, 1800))
+        if (stopReq) return null
+        if (!svc.tapInside(k.left, k.top, k.right, k.bottom, avoid)) { CollectState.log("商品を開く 押せず「$kName」"); return null }
+        val tap = svc.lastTapDesc
+        // 開いたか：画面が変わり、検索結果の商品がほとんど見えなくなったら開いた
+        var opened = false
+        var rr: ScrollService.ReadResult? = null
+        for (t in 0 until 12) {
+            sleepUnlessStopped(500)
+            rr = svc.readNodes(READ_MAX_NODES)
+            val seenNow = CollectParser.parse(rr.nodes, c.site, c.closed).items.count { it.key in c.seen }
+            if (sig(rr) != beforeSig && seenNow * 2 < beforeSeen.coerceAtLeast(2)) { opened = true; break }
+        }
+        if (!opened) { CollectState.log("商品を開く 開かず「$kName」 $tap"); return null }
+        lastPeekName = kName
+        sleepUnlessStopped(rl(800, 1500))
+        rr = svc.readNodes(READ_MAX_NODES)
+        blockedText(rr.nodes)?.let { CollectState.log("確認画面 「$it」"); return "確認画面: $it" }
+        // 見る時間：数秒〜数十秒、毎回違う（前回と2秒以上ずらす）
+        var look: Long
+        var t = 0
+        do { look = if (rnd.nextDouble() < 0.6) rl(3_000, 15_000) else rl(15_000, 45_000); t++ } while (t < 10 && kotlin.math.abs(look - lastPeekWait) < 2000)
+        lastPeekWait = look
+        val end = System.currentTimeMillis() + look
+        // 見ている間、時々ゆっくり下へなぞって写真の下や説明を読む・少し上へ戻る（押さない）
+        val moves = ArrayList<String>()
+        while (!stopReq && System.currentTimeMillis() < end - 2500) {
+            sleepUnlessStopped(minOf(rl(1500, 6000), end - System.currentTimeMillis() - 2000).coerceAtLeast(0))
+            if (stopReq || System.currentTimeMillis() >= end - 2000) break
+            if (rnd.nextDouble() < 0.45) {
+                val up = moves.isNotEmpty() && rnd.nextDouble() < 0.25
+                val d = rf(0.25f, 0.50f)
+                val y0 = if (up) rf(0.25f, 0.35f) else rf(0.65f, 0.80f)
+                val y1 = if (up) y0 + d else y0 - d
+                val ms = rl(450, 1200)
+                svc.swipe(rf(0.25f, 0.50f), y0, y1.coerceIn(0.10f, 0.92f), ms, true, rf(-0.03f, 0.03f), rf(-0.04f, 0.04f))
+                moves += "${if (up) "上" else "下"} ${(d * 100).toInt()}% ${ms}ms"
+            }
+        }
+        sleepUnlessStopped((end - System.currentTimeMillis()).coerceAtLeast(0))
+        if (stopReq) { svc.pressBack(); return "止める" }
+        // 端末の「戻る」で検索結果へ
+        for (attempt in 0 until 2) {
+            svc.pressBack()
+            for (q in 0 until 12) {
+                sleepUnlessStopped(500)
+                if (peekCount(svc, c) >= 1) {
+                    CollectState.log("商品を開いた 見た${look / 1000}秒「$kName」 $tap${if (moves.isEmpty()) "" else " 商品ページで " + moves.joinToString("、")}${if (attempt > 0) " (戻る2回)" else ""}")
+                    sleepUnlessStopped(rl(600, 2000))
+                    return ""
+                }
+            }
+        }
+        CollectState.log("商品を開いた 見た${look / 1000}秒「$kName」 戻れず")
+        return "エラー: 商品ページから検索結果へ戻れなかった"
+    }
 
     /** 1回分（販売中・売り切れ・1回だけ）を集める。止まった理由を返す */
     private fun runPhase(svc: ScrollService, c: Ctx, stage: Stage): String {
@@ -582,6 +687,15 @@ object Collector {
                     // v1.2.11 人が見る速さ：速さの上限・たまの休憩・毎回違う間隔・たまに少し戻る
                     pace.beforeScroll(CollectState.count() - n0, p0)
                     if (stopReq) { reason = "止める"; break }
+                    // v1.2.16 たまに商品を開いて少し見て戻る
+                    val pk = maybePeek(svc, c, pr)
+                    if (pk != null && pk.isNotEmpty()) { reason = pk; return@run }
+                    if (pk != null) {
+                        prev = HashMap()
+                        recover = maxOf(recover, 3)
+                        rr = svc.readNodes(READ_MAX_NODES)
+                        continue
+                    }
                     val back = pace.maybeScrollBack(svc)
                     if (back > 0f) {
                         // 戻った分＋2回は新規なしでも止めない（戻った所の商品は重複として数える）
@@ -612,6 +726,7 @@ object Collector {
                         rr = after
                         if (changed || fresh > 0) {
                             pace.forwardDone()
+                            forwardSincePeek++
                             CollectState.log("${if (i % 2 == 0) lastSwipeDesc else "下 " + MOVES[i]} 間隔${pace.lastGap}ms 動いた 文字$beforeN→${after.nodes.size} 新しい商品$fresh 待ち${waited}ms 通知$ev")
                             preferred = i
                             moved = true
@@ -631,7 +746,7 @@ object Collector {
                     if (next == null) CollectState.log("次のページ なし")
                     else if (pace.beforeNextPage().let { !stopReq } && svc.clickNode(next)) {
                         page++
-                        CollectState.log("次のページ $page「${next.text}」")
+                        CollectState.log("次のページ $page「${next.text}」 ${svc.lastTapDesc}")
                         newSincePage = 0
                         noNew = 0
                         prev = HashMap()
