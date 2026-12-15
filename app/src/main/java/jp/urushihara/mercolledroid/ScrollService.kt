@@ -393,17 +393,30 @@ class ScrollService : AccessibilityService() {
 
         val slop = android.view.ViewConfiguration.get(this).scaledTouchSlop
         var downX = 0f; var downY = 0f; var startX = 0; var startY = 0; var moved = false
+        // v1.1.7：長押しで画面の裏の文字を全部読んで、このアプリの画面に出す（調べる用）
+        var longFired = false
+        val longPress = Runnable {
+            if (!moved && backButton === btn) {
+                longFired = true
+                btn.alpha = 1f
+                btn.text = "読み取り中"
+                dumpAndGoBack()
+            }
+        }
         btn.setOnTouchListener { v, e ->
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downX = e.rawX; downY = e.rawY; startX = lp.x; startY = lp.y; moved = false
+                    longFired = false
                     v.alpha = 0.7f
+                    main.removeCallbacks(longPress)
+                    main.postDelayed(longPress, LONG_PRESS_MS)
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = e.rawX - downX
                     val dy = e.rawY - downY
-                    if (!moved && (abs(dx) > slop || abs(dy) > slop)) moved = true
-                    if (moved) {
+                    if (!moved && (abs(dx) > slop || abs(dy) > slop)) { moved = true; main.removeCallbacks(longPress) }
+                    if (moved && !longFired) {
                         val (w, h) = screenSize()
                         lp.x = (startX - dx.toInt()).coerceIn(0, (w - v.width).coerceAtLeast(0))
                         lp.y = (startY + dy.toInt()).coerceIn(0, (h - v.height).coerceAtLeast(0))
@@ -411,11 +424,13 @@ class ScrollService : AccessibilityService() {
                     }
                 }
                 MotionEvent.ACTION_UP -> {
+                    main.removeCallbacks(longPress)
                     v.alpha = 1f
-                    if (moved) prefs.edit().putInt(KEY_BACK_X, lp.x).putInt(KEY_BACK_Y, lp.y).apply()
+                    if (longFired) { /* 長押しの処理が動いている */ }
+                    else if (moved) prefs.edit().putInt(KEY_BACK_X, lp.x).putInt(KEY_BACK_Y, lp.y).apply()
                     else goBackToApp()
                 }
-                MotionEvent.ACTION_CANCEL -> v.alpha = 1f
+                MotionEvent.ACTION_CANCEL -> { main.removeCallbacks(longPress); v.alpha = 1f }
             }
             true
         }
@@ -444,6 +459,133 @@ class ScrollService : AccessibilityService() {
         fleaRef = FleaRef(frontPkg, frontClass, null, System.currentTimeMillis(), "")
         removeBackButtonNow()
         openApp()
+    }
+
+    /**
+     * v1.1.7「戻る」長押し：その瞬間の画面の裏の文字（ユーザー補助で読める文字）を全部集めて、
+     * このアプリの画面に戻って全文を出す。読んだ文字は screenDump（メモリ）に置くだけで、保存も送信もしない。
+     * その後は「戻る」を押した時と同じ（「戻る」を消してこのアプリへ戻る）。
+     */
+    private fun dumpAndGoBack() {
+        val pkgAtPress = frontPkg
+        val clsAtPress = frontClass
+        Thread {
+            val text = try {
+                dumpScreen(pkgAtPress, clsAtPress)
+            } catch (t: Throwable) {
+                "画面の裏の文字を読めませんでした\n" + android.util.Log.getStackTraceString(t)
+            }
+            main.post {
+                screenDump = text
+                goBackToApp()
+            }
+        }.start()
+    }
+
+    private fun appLabel(pkg: String?): String {
+        if (pkg.isNullOrEmpty()) return "(不明)"
+        return try {
+            packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
+        } catch (_: Throwable) {
+            "(名前を取れず)"
+        }
+    }
+
+    private fun windowType(t: Int): String = when (t) {
+        android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION -> "アプリ"
+        android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD -> "キーボード"
+        android.view.accessibility.AccessibilityWindowInfo.TYPE_SYSTEM -> "システム"
+        android.view.accessibility.AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY -> "ユーザー補助の浮動"
+        android.view.accessibility.AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER -> "分割の仕切り"
+        else -> "種類$t"
+    }
+
+    /** 1行に収める（文字の中の改行は ⏎ に置き換える。省略はしない） */
+    private fun one(s: CharSequence): String = s.toString().replace("\r\n", "⏎").replace("\n", "⏎").replace("\r", "⏎")
+
+    private fun dumpScreen(pkgAtPress: String?, clsAtPress: String?): String {
+        val sb = StringBuilder()
+        val now = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.JAPAN).format(java.util.Date())
+        val (sw, sh) = screenSize()
+        sb.append("画面の裏の文字（メルコレドロイド v").append(BuildConfig.VERSION_NAME).append("）\n")
+        sb.append("日時: ").append(now).append("\n")
+        sb.append("前に出ていたアプリ: ").append(appLabel(pkgAtPress)).append(" (").append(pkgAtPress ?: "不明").append(")\n")
+        sb.append("画面の種類: ").append(clsAtPress ?: "不明").append("\n")
+        sb.append("画面の大きさ: ").append(sw).append("x").append(sh).append("\n")
+        sb.append("検索ワード: ").append(FleaTarget.keywords(this).joinToString(" ").ifEmpty { "(なし)" }).append("\n")
+        sb.append("開いたURL: ").append(FleaTarget.url(this) ?: "(なし)").append("\n")
+        sb.append("書式: 番号 | 種類 | 文字 | 位置 左,上-右,下 | 押せるか | 見えるか | 部品 | id\n")
+
+        // 読む窓：自分の浮動ボタン（ユーザー補助の浮動）と自分のアプリ以外の全部
+        val roots = ArrayList<Pair<String, android.view.accessibility.AccessibilityNodeInfo>>()
+        try {
+            for (w in windows) {
+                if (w.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
+                val r = w.root ?: continue
+                if (r.packageName?.toString() == packageName) continue
+                val title = if (Build.VERSION.SDK_INT >= 24) w.title?.toString() ?: "" else ""
+                roots += "窓 ${windowType(w.type)} / ${r.packageName} ${if (title.isNotEmpty()) "/ $title " else ""}/ 重なり${w.layer}${if (w.isActive) " / 操作中" else ""}" to r
+            }
+        } catch (_: Throwable) {
+        }
+        if (roots.isEmpty()) {
+            rootInActiveWindow?.let { r ->
+                if (r.packageName?.toString() != packageName) roots += "窓 操作中の画面 / ${r.packageName}" to r
+            }
+        }
+        if (roots.isEmpty()) {
+            sb.append("\n読める窓がありませんでした（ユーザー補助がオフ、または画面がまだ出ていない）\n")
+            return sb.toString()
+        }
+
+        var no = 0
+        var nodes = 0
+        var hidden = 0
+        val r = android.graphics.Rect()
+        for ((label, root) in roots) {
+            sb.append("\n===== ").append(label).append(" =====\n")
+            // 深さ優先で上から順（画面の並びに近い順）。親が押せるかも引き継ぐ
+            val stack = ArrayDeque<Pair<android.view.accessibility.AccessibilityNodeInfo, Boolean>>()
+            stack.addLast(root to false)
+            while (stack.isNotEmpty() && nodes < DUMP_MAX_NODES) {
+                val (n, parentClickable) = stack.removeLast()
+                nodes++
+                val clickable = n.isClickable
+                val press = when {
+                    clickable && n.isLongClickable -> "押せる・長押し可"
+                    clickable -> "押せる"
+                    n.isLongClickable -> "長押し可"
+                    parentClickable -> "押せる部品の中"
+                    else -> "押せない"
+                }
+                val visible = n.isVisibleToUser
+                n.getBoundsInScreen(r)
+                val pos = "${r.left},${r.top}-${r.right},${r.bottom}"
+                val cls = n.className?.toString()?.substringAfterLast('.') ?: ""
+                val id = n.viewIdResourceName?.substringAfter(":id/") ?: ""
+                fun add(kind: String, v: CharSequence?) {
+                    if (v == null || v.isBlank()) return
+                    no++
+                    if (!visible) hidden++
+                    sb.append(no).append(" | ").append(kind).append(" | ").append(one(v)).append(" | ").append(pos)
+                        .append(" | ").append(press).append(" | ").append(if (visible) "見える" else "見えない")
+                        .append(" | ").append(cls).append(" | ").append(id).append("\n")
+                }
+                add("表示文字", n.text)
+                add("説明文", n.contentDescription)
+                if (Build.VERSION.SDK_INT >= 26) add("ヒント", n.hintText)
+                if (Build.VERSION.SDK_INT >= 28) { add("ツールチップ", n.tooltipText); add("枠の名前", n.paneTitle) }
+                if (Build.VERSION.SDK_INT >= 30) add("状態", n.stateDescription)
+                add("エラー文", n.error)
+                val kids = ArrayList<android.view.accessibility.AccessibilityNodeInfo>()
+                for (k in 0 until n.childCount) n.getChild(k)?.let { kids += it }
+                // 後ろから積むと先頭の子から取り出せる
+                for (k in kids.indices.reversed()) stack.addLast(kids[k] to (parentClickable || clickable))
+            }
+        }
+        sb.append("\n合計: 文字 ").append(no).append(" 個（うち見えない ").append(hidden).append(" 個）、部品 ").append(nodes).append(" 個\n")
+        if (nodes >= DUMP_MAX_NODES) sb.append("部品が多すぎるため ").append(DUMP_MAX_NODES).append(" 個で読むのを止めました\n")
+        return sb.toString()
     }
 
     /**
@@ -519,6 +661,12 @@ class ScrollService : AccessibilityService() {
         class FleaRef(val pkg: String?, val cls: String?, val sig: ScreenSig?, val at: Long, val note: String)
 
         @Volatile var fleaRef: FleaRef? = null
+
+        /** 「戻る」長押しで読んだ画面の裏の文字（メモリだけ。MainActivity が取り出して表示する） */
+        @Volatile var screenDump: String? = null
+
+        private const val LONG_PRESS_MS = 700L
+        private const val DUMP_MAX_NODES = 50000
 
         private const val RECENTS_GAP_MS = 450L
         /** 「戻る」ボタンを見直す間隔 */

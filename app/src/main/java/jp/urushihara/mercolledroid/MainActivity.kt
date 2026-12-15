@@ -55,6 +55,10 @@ class MainActivity : Activity() {
     private lateinit var a11yRow: LinearLayout
     private lateinit var errorBox: LinearLayout
     private lateinit var errorText: TextView
+    // v1.1.7「戻る」長押しで読んだ画面の裏の文字（全文＋コピー）。メモリだけで保存しない
+    private lateinit var dumpBox: LinearLayout
+    private lateinit var dumpText: TextView
+    private var shownDump: String? = null
 
     private var pendingStart = false
     private var shownError: String? = null
@@ -105,6 +109,7 @@ class MainActivity : Activity() {
         pendingRelease?.let { r ->
             if (canInstall()) { pendingRelease = null; startDownload(r) }
         }
+        ScrollService.screenDump?.let { shownDump = it; ScrollService.screenDump = null }
         web.onResume()
         CaptureState.addListener(listener)
         render()
@@ -281,6 +286,35 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(200f)))
         root.addView(errorBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
+        // 画面の裏の文字（「戻る」長押しの結果。全文＋コピー）
+        dumpBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
+            background = GradientDrawable().apply {
+                setColor(Color.rgb(236, 239, 241))
+                setStroke(dp(1f), Color.rgb(176, 190, 197))
+            }
+        }
+        val dumpHead = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        dumpHead.addView(TextView(this).apply {
+            text = "画面の裏の文字"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.rgb(38, 50, 56))
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        dumpHead.addView(smallButton("全文をコピー").apply { setOnClickListener { copyDump() } })
+        dumpHead.addView(smallButton("閉じる").apply { setOnClickListener { shownDump = null; render() } })
+        dumpBox.addView(dumpHead)
+        dumpText = TextView(this).apply {
+            setTextIsSelectable(true)
+            typeface = Typeface.MONOSPACE
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextColor(Color.rgb(33, 33, 33))
+        }
+        dumpBox.addView(ScrollView(this).apply { addView(dumpText) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (resources.displayMetrics.heightPixels * 0.55f).toInt()))
+        root.addView(dumpBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
         // メルコレ
         web = WebView(this)
         root.addView(web, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -329,6 +363,21 @@ class MainActivity : Activity() {
         val err = shownError
         errorBox.visibility = if (err == null) View.GONE else View.VISIBLE
         errorText.text = err ?: ""
+
+        val dump = shownDump
+        dumpBox.visibility = if (dump == null) View.GONE else View.VISIBLE
+        if (dumpText.text.toString() != (dump ?: "")) dumpText.text = dump ?: ""
+    }
+
+    private fun copyDump() {
+        val text = shownDump ?: return
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        try {
+            cm.setPrimaryClip(ClipData.newPlainText("MercolleDroid screen text", text))
+            Toast.makeText(this, "コピーしました", Toast.LENGTH_SHORT).show()
+        } catch (t: Throwable) {
+            showError(t, "全文をコピーできませんでした（${text.length}文字）")
+        }
     }
 
     private fun copyError() {
