@@ -158,10 +158,9 @@ object FleaTarget {
         false
     }
 
-    /** v1.2.7 アプリで開くフリマ（URL の場所 → よく知られたアプリ名）。ヤフオクは落札相場を Chrome で開くので入れない */
+    /** アプリで開くフリマ（URL の場所 → よく知られたアプリ名）。v1.2.8：ヤフーフリマはアプリの裏の文字に商品名が無いので Chrome（Web）に戻した。ヤフオクは落札相場を Chrome */
     private val APP_SITES = listOf(
         listOf("mercari.com") to MERCARI_APP,
-        listOf("paypayfleamarket.yahoo.co.jp") to "jp.co.yahoo.android.paypayfleamarket",
         listOf("fril.jp", "rakuma.rakuten.co.jp", "item.fril.jp") to "jp.co.fablic.fril",
     )
 

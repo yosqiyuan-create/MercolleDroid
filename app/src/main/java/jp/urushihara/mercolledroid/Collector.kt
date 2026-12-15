@@ -22,6 +22,7 @@ object Collector {
     @Volatile private var stopReq = false
 
     private const val NO_NEW_LIMIT = 3
+    private val SALE_STATE = Regex("販売中|売り切れ|売切|SOLD|販売状況|すべての商品|販売済")
     /** スクロールの後、新しい商品が出るまで待つ最長（v1.2.3） */
     private const val WAIT_NEW_MAX_MS = 3000L
     private const val POLL_MS = 400L
@@ -44,6 +45,7 @@ object Collector {
         // 収集中は「戻る」「収集開始」を出さない（撮影と同じく、終わったらこのアプリへ戻る）
         FleaTarget.endViewing(svc)
         CollectState.begin(site.label, word)
+        exTotal.clear()
         // v1.2.1 ログの先頭は前に出ているアプリ（Chrome で開けているか一目で分かるように）
         val front = svc.frontPackage()
         CollectState.log("アプリ ${front ?: "不明"} ${svc.appLabel(front)}")
@@ -129,7 +131,16 @@ object Collector {
                 }
                 prev = HashMap(cur.mapValues { it.value.size })
                 var nEx = 0
-                pr.excluded.forEach { if (excludedKeys.add(it)) nEx++ }
+                val exNow = LinkedHashMap<String, Int>()
+                pr.excluded.forEach {
+                    if (excludedKeys.add(it)) {
+                        nEx++
+                        val cat = exLabel(it.substringBefore('\t'))
+                        exNow[cat] = (exNow[cat] ?: 0) + 1
+                        exTotal[cat] = (exTotal[cat] ?: 0) + 1
+                    }
+                }
+                if (exNow.isNotEmpty()) CollectState.log("除外内訳 " + exNow.entries.joinToString(" ") { "${it.key}${it.value}" })
                 CollectState.dup += nDup
                 CollectState.excluded = excludedKeys.size
                 pr.notes.forEach { if (notes.add(it)) CollectState.log("件数 $it") }
@@ -145,6 +156,15 @@ object Collector {
                 pr.missed.firstOrNull()?.let { m -> CollectState.log("未取出の文字コード " + m.takeLast(14).map { "%04X".format(it.code) }.joinToString(" ")) }
                 // 最初の読みでは、商品カードの文字の例を5つまで出す（画面の文字の形・売り切れの表し方を確かめる用）
                 if (round == 1) pr.samples.forEach { CollectState.log("カード例 ${it.take(200)}") }
+                // v1.2.8 ヤフーフリマ Web：売れた商品が出る画面かどうかを最初の読みで確かめてログに出す
+                if (round == 1 && site == Site.YFLEA) {
+                    val st = rr.nodes.map { it.text.trim() }.filter { SALE_STATE.containsMatchIn(it) && it.length <= 30 }.distinct().take(6)
+                    CollectState.log(
+                        if (st.isEmpty()) "販売状況の表示 見つからず"
+                        else "販売状況の表示 " + st.joinToString(" | ") { "「$it」" }
+                    )
+                    if (pr.soldShown == 0) CollectState.log("売り切れ表示なし この画面では売れた商品が出ていない")
+                }
                 // v1.2.5 1件も取れなかった時は画面の文字数を出す（アプリの画面の形が違う時に「戻る」長押しで確かめる目安）
                 if (pr.items.isEmpty()) CollectState.log("取れず 文字${rr.nodes.size} 見える${visibleCount(rr)} カード${pr.cards} 窓${rr.windows.size}")
                 // v1.2.4 売り切れの読み取り漏れを確かめる用：画面の中の「売り切れ」表示の数と、売り切れの印を付けた数
@@ -228,6 +248,19 @@ object Collector {
         }
     }
 
+    /** 除外の種類ごとの数（この収集の合計） */
+    private val exTotal = LinkedHashMap<String, Int>()
+
+    private fun exLabel(k: String) = when (k) {
+        "auction" -> "ヤフオク差し込み"
+        "ad" -> "広告"
+        "reco" -> "おすすめ"
+        "banner" -> "アプリ案内"
+        "catalog" -> "製品カタログ"
+        "summary" -> "落札相場まとめ"
+        else -> k
+    }
+
     /** 止まった理由（ログの最後と結果画面に出す） */
     private fun reasonLabel(r: String): String = when {
         r == "止める" -> "止めるを押した"
@@ -244,6 +277,7 @@ object Collector {
         try { CollectState.finish() } catch (_: Throwable) {}
         try { save(c) } catch (_: Throwable) {}
         try { CollectState.log("件数 " + CollectState.summary()) } catch (_: Throwable) {}
+        try { if (exTotal.isNotEmpty()) CollectState.log("除外の合計 " + exTotal.entries.joinToString(" ") { "${it.key}${it.value}" }) } catch (_: Throwable) {}
         try { CollectState.log("停止理由 $label") } catch (_: Throwable) {}
         try { CollectState.log("終了") } catch (_: Throwable) {}
     }

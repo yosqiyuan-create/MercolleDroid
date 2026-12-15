@@ -89,9 +89,18 @@ object CollectParser {
         "^(いいね！?|いいね\\s?[0-9]+|[0-9]+\\s?いいね|SOLD|sold|売り切れ|売切|送料込み?|送料無料|送料別|PR|広告|新着|値下げ|" +
             "オークション|入札.*|落札(価格|日|日時)?.*|開始(価格)?|即決(価格)?|現在(価格)?|価格|送料.*|終了.*|あなたのお探しの製品|商品の画像|画像|もっと見る|すべて見る|次へ|前へ|次のページ|" +
             "絞り込み|並び替え|おすすめ順|新しい順|検索|戻る|メニュー|ホーム|お気に入り|" +
-            "[0-9]+件出品中|[0-9,]+\\s?件中.*|約.*件中.*|最大.*|.*ポイント.*|.*%.*|残り.*|[0-9:/ 　.-]+)$"
+            "[0-9]+件出品中|[0-9,]+\\s?件中.*|約.*件中.*|最大.*|.*ポイント.*|.*%.*|.*対象|.*カウントダウン.*|残り.*|[0-9:/ 　.-]+)$"
     )
-    private val CUT_TAIL = Regex("\\s*(いいね！?|最大[0-9]+%|送料|PayPay|ポイント|残り|入札).*$")
+    private val CUT_TAIL = Regex("\\s*(いいね！?|最大[0-9]+%|[0-9]+\\s?[%％]\\s?対象|[0-9]*\\s?カウントダウン|ボーナス対象|送料|PayPay|ポイント|残り|入札).*$")
+
+    /** v1.2.8 広告・案内（商品ではない） */
+    private val AD = Regex("(^|\\s|\\|)(PR|広告|スポンサー|Sponsored|AD)(\\s|\\||$)")
+    private val BANNER = Regex("アプリをダウンロード|アプリで開く|アプリで見る|アプリなら|アプリをインストール|インストールする|ダウンロードする")
+    /** ヤフーフリマの中のヤフオクの差し込み（入札中の値段で、売れた値段ではない） */
+    private val AUCTION_IN_FLEA = Regex("ヤフオク|Yahoo!オークション|オークション|入札|残り\\s?[0-9]+\\s?(日|時間|分)")
+    /** おすすめ等、検索結果ではない商品の列の見出し。この後の商品カードは次の検索結果の見出しまで除外 */
+    private val RECO_HEAD = Regex("^((あなたへの|こちらも|その他の|ほかの)?おすすめ(の)?(商品|アイテム)?|最近(見た|チェックした|閲覧した)(商品|アイテム)?|閲覧履歴|この商品を見た人.*|この商品をチェックした人.*|関連(する)?(商品|アイテム)|人気の(商品|アイテム).*|PR商品|注目の(商品|アイテム).*|ピックアップ.*)$")
+    private val RESULT_HEAD = Regex("検索結果|件中|並び替え|並べ替え|絞り込み|おすすめ順|新着順|新しい順|安い順|高い順|次のページ|次へ")
 
     fun price(s: String): Int? = s.replace(",", "").toIntOrNull()
 
@@ -127,11 +136,26 @@ object CollectParser {
 
         var cards = 0
         val missed = ArrayList<String>()
+        var inReco = false
         for ((g, raw) in groups) {
             val strs = mergeYen(raw, site)
             val i0 = items.size
             val e0 = excluded.size
-            parseGroup(strs, site, closed, items, excluded)
+            val joined0 = strs.joinToString(" ")
+            val priced = PRICE.containsMatchIn(joined0) || BARE_IN.containsMatchIn(joined0)
+            if (!g.startsWith("c")) {
+                // 押せない見出し：おすすめ等の列の始まり・検索結果の見出し
+                if (RECO_HEAD.matches(joined0)) inReco = true
+                else if (RESULT_HEAD.containsMatchIn(joined0)) inReco = false
+            }
+            // v1.2.8 広告・アプリの案内・おすすめの列・ヤフーフリマの中のヤフオクは商品として取らない（除外に数える）
+            when {
+                priced && BANNER.containsMatchIn(joined0) -> excluded += "banner\t" + norm(joined0)
+                priced && AD.containsMatchIn(joined0) -> excluded += "ad\t" + norm(joined0)
+                priced && inReco && g.startsWith("c") -> excluded += "reco\t" + norm(joined0)
+                priced && site == Site.YFLEA && AUCTION_IN_FLEA.containsMatchIn(joined0) -> excluded += "auction\t" + norm(joined0)
+                else -> parseGroup(strs, site, closed, items, excluded)
+            }
             if (g.startsWith("c")) {
                 val joined = strs.joinToString(" ")
                 if (PRICE.containsMatchIn(joined) || BARE_IN.containsMatchIn(joined)) {
