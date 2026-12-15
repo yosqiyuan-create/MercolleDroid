@@ -46,7 +46,7 @@ object Collector {
         CollectState.begin(site.label, word)
         // v1.2.1 ログの先頭は前に出ているアプリ（Chrome で開けているか一目で分かるように）
         val front = svc.frontPackage()
-        CollectState.log("アプリ ${svc.appLabel(front)} (${front ?: "不明"})${if (front == FleaTarget.CHROME) "" else " Chromeではない"}")
+        CollectState.log("アプリ ${front ?: "不明"} ${svc.appLabel(front)}")
         CollectState.log("開始 ${site.label} $word${if (closed) " 落札相場" else ""}")
         url?.let { CollectState.log("URL $it") }
         svc.showCollectOverlay { stopReq = true }
@@ -141,6 +141,8 @@ object Collector {
                         "(通常$normal 売切$sold オク$auc) 未取出${pr.missed.size} 新規$nNew 重複$nDup 除外$nEx 計${CollectState.count()}"
                 )
                 pr.missed.take(3).forEach { CollectState.log("未取出 ${it.take(160)}") }
+                // v1.2.5 1件も取れなかった時は画面の文字数を出す（アプリの画面の形が違う時に「戻る」長押しで確かめる目安）
+                if (pr.items.isEmpty()) CollectState.log("取れず 文字${rr.nodes.size} 見える${visibleCount(rr)} カード${pr.cards} 窓${rr.windows.size}")
                 // v1.2.4 売り切れの読み取り漏れを確かめる用：画面の中の「売り切れ」表示の数と、売り切れの印を付けた数
                 CollectState.log("売り切れ表示${pr.soldShown}(カード外${pr.soldOutside}) 売切取出$sold")
                 pr.soldMissed.take(3).forEach { CollectState.log("売り切れ漏れ ${it.take(160)}") }

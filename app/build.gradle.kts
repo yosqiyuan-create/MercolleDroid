@@ -4,8 +4,8 @@ plugins {
 }
 
 // バージョンはここだけで管理する（versionCode は毎回 1 ずつ増やす）
-val appVersionName = "1.2.4"
-val appVersionCode = 23
+val appVersionName = "1.2.5"
+val appVersionCode = 24
 
 android {
     namespace = "jp.urushihara.mercolledroid"

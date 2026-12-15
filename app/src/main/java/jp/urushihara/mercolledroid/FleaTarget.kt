@@ -146,7 +146,27 @@ object FleaTarget {
             .addCategory(Intent.CATEGORY_BROWSABLE)
             .putExtra(android.provider.Browser.EXTRA_APPLICATION_ID, c.packageName)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            .also { if (url.startsWith("http") && hasChrome(c)) it.setPackage(CHROME) }
+            .also { i -> openerFor(c, Uri.parse(url))?.let { i.setPackage(it) } }
+    }
+
+    /** v1.2.5 メルカリのアプリ（入っていればメルカリの検索はアプリで開く） */
+    const val MERCARI_APP = "com.kouzoh.mercari"
+
+    private fun installed(c: Context, pkg: String): Boolean = try {
+        c.packageManager.getApplicationInfo(pkg, 0).enabled
+    } catch (_: Throwable) {
+        false
+    }
+
+    /**
+     * 「開く」で開く先のアプリ（v1.2.5）：メルカリの URL はメルカリのアプリ（入っていなければ Chrome）、
+     * それ以外の http/https は Chrome（v1.2.1）。Chrome も無ければ null（端末の既定）
+     */
+    fun openerFor(c: Context, u: Uri): String? {
+        if (u.scheme != "https" && u.scheme != "http") return null
+        val host = u.host ?: ""
+        if ((host == "mercari.com" || host.endsWith(".mercari.com")) && installed(c, MERCARI_APP)) return MERCARI_APP
+        return if (hasChrome(c)) CHROME else null
     }
 
     /** v1.2.1 フリマは必ず Chrome で開く（メルカリ等のアプリに横取りされないように。裏の文字の形は Chrome の Web 版で確かめた） */

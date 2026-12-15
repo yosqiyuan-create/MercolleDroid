@@ -14,6 +14,8 @@
 
     <!-- Android 11 以降：フリマのアプリ（ブラウザ）を前に出す・ホーム画面と既定のブラウザを見分けるために、起動できるアプリ・ホームアプリ・ブラウザを見えるようにする -->
     <queries>
+        <package android:name="com.android.chrome" />
+        <package android:name="com.kouzoh.mercari" />
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />

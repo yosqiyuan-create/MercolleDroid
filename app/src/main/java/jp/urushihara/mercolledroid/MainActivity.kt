@@ -704,11 +704,18 @@ class MainActivity : Activity() {
             i.selector = null
             // ブラウザに「メルコレドロイドから開いた」と伝える（Chrome は同じタブを使い回す。撮影開始で同じ画面を出し直せるように）
             i.putExtra(android.provider.Browser.EXTRA_APPLICATION_ID, packageName)
-            // v1.2.1 http/https は Chrome を指定して開く（メルカリ等のアプリに横取りされないように）。Chrome が無い時だけ今までどおり
-            val isWeb = u.scheme == "https" || u.scheme == "http"
-            if (isWeb && FleaTarget.hasChrome(this)) {
-                i.setPackage(FleaTarget.CHROME)
-                try { startActivity(i) } catch (_: ActivityNotFoundException) { i.setPackage(null); startActivity(i) }
+            // v1.2.1 http/https は Chrome を指定して開く（他のアプリに横取りされないように）。
+            // v1.2.5 メルカリだけはメルカリのアプリで検索画面を開く（入っていなければ Chrome）
+            val opener = FleaTarget.openerFor(this, u)
+            if (opener != null) {
+                i.setPackage(opener)
+                try {
+                    startActivity(i)
+                } catch (_: ActivityNotFoundException) {
+                    // メルカリのアプリが受けられなかった時は Chrome、それも無ければ端末の既定
+                    i.setPackage(if (opener != FleaTarget.CHROME && FleaTarget.hasChrome(this)) FleaTarget.CHROME else null)
+                    try { startActivity(i) } catch (_: ActivityNotFoundException) { i.setPackage(null); startActivity(i) }
+                }
             } else startActivity(i)
             if (u.scheme == "https" || u.scheme == "http" || u.scheme == "intent") {
                 FleaTarget.opened(this, u)
