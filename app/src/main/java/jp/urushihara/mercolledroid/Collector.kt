@@ -41,7 +41,7 @@ object Collector {
      * v1.2.11 人が画面を見ている速さに落とす：
      *  - スクロールの間隔は毎回 1.5〜4秒の間で変える
      *  - たまに5〜15秒眺める・数十秒（20〜50秒）止まる、3〜7分に1回は1〜3分じっと見る。休憩中はログに「休憩◯秒」
-     *  - たまに少し上へ戻る
+     *  - たまに上へ戻る（v1.2.14：小さく／大きく、ゆっくり／速く。v1.2.15：戻った後は20〜60秒止まって見直し、新しい商品が出るまで下へ進む）
      *  - 速さが1分150件を超えそうなら待つ（「速さ調整◯秒」）
      *  - 「次のページ」はページの最後まで読んでから10〜30秒（毎回違う時間）置いて押す（v1.2.13）
      */
@@ -77,12 +77,60 @@ object Collector {
 
         var lastGap = 0L
 
-        fun maybeScrollBack(svc: ScrollService) {
-            if (rnd.nextDouble() >= 0.12) return
-            CollectState.log("少し戻る")
-            Collector.lastSwipeDesc = ""
-            svc.swipe(rf(0.25f, 0.50f), rf(0.34f, 0.48f), rf(0.50f, 0.66f), rl(300, 800), true, rf(-0.04f, 0.04f), rf(-0.05f, 0.05f))
-            sleepUnlessStopped(rl(800, 2000))
+        /**
+         * v1.2.14 たまに上へ戻る。戻る距離も速さも毎回変える。
+         *  - 小さく（10〜30%）／中くらい（30〜50%）／急にかなり上まで（55〜85%、2回続けてなぞる事も）
+         *  - 速さは ゆっくり（800〜1300ms）／ふつう（450〜800ms）／速く（180〜400ms）
+         *  - 戻った後は下へ数回進むまで次の戻りはしない。大きく戻るのは2分以上あける（同じ所を行き来しない）
+         * 戻った距離（画面何枚分か）を返す。戻らなかった時は 0
+         */
+        private var forwardSinceBack = 0
+        private var needForward = rl(3, 6).toInt()
+        private var lastBigBackAt = 0L
+        private var lastBack = 0f
+        private var lastReview = 0L
+
+        fun forwardDone() { forwardSinceBack++ }
+
+        fun maybeScrollBack(svc: ScrollService): Float {
+            if (forwardSinceBack < needForward) return 0f
+            if (rnd.nextDouble() >= 0.15) return 0f
+            val now = System.currentTimeMillis()
+            val r = rnd.nextDouble()
+            val bigOk = now - lastBigBackAt > 120_000
+            var dist = when {
+                bigOk && r < 0.20 -> { lastBigBackAt = now; rf(0.55f, 0.85f) }
+                r < 0.55 -> rf(0.10f, 0.30f)
+                else -> rf(0.30f, 0.50f)
+            }
+            // 前回と似た距離なら引き直す（同じ動きをしない）
+            var tries = 0
+            while (tries++ < 10 && kotlin.math.abs(dist - lastBack) < 0.04f) dist = (dist + rf(-0.12f, 0.12f)).coerceIn(0.10f, 0.85f)
+            lastBack = dist
+            // 大きく戻る時は2回に分けてなぞる事もある
+            val parts = if (dist > 0.60f && rnd.nextDouble() < 0.5) listOf(dist * rf(0.45f, 0.60f)).let { it + (dist - it[0]) } else listOf(dist)
+            var total = 0f
+            for (d in parts) {
+                if (stopReq) break
+                val ms = when (rnd.nextInt(3)) { 0 -> rl(800, 1300); 1 -> rl(450, 800); else -> rl(180, 400) }
+                val y0 = rf(0.10f, (0.92f - d).coerceAtLeast(0.11f))
+                val y1 = (y0 + d).coerceAtMost(0.94f)
+                val dd = y1 - y0
+                CollectState.log("上 ${(dd * 100).toInt()}% ${ms}ms")
+                svc.swipe(rf(0.25f, 0.50f), y0, y1, ms, rnd.nextDouble() < 0.6, rf(-0.04f, 0.04f), rf(-0.05f, 0.05f))
+                total += dd
+                sleepUnlessStopped(rl(400, 1200))
+            }
+            // v1.2.15 戻った所で数十秒止まって見直す（毎回違う時間。前回と2秒以上ずらす）
+            var w: Long
+            var t = 0
+            do { w = rl(20_000, 60_000); t++ } while (t < 10 && kotlin.math.abs(w - lastReview) < 2000)
+            lastReview = w
+            CollectState.log("見直し${w / 1000}秒")
+            sleepUnlessStopped(w)
+            forwardSinceBack = 0
+            needForward = rl(3, 7).toInt()
+            return total
         }
 
         /** v1.2.13 「次のページ」の前は10〜30秒、毎回違う時間（前回と1秒以上ずらす）待つ */
@@ -416,7 +464,7 @@ object Collector {
             tries++
         } while (tries < 10 && kotlin.math.abs(x - lastSwipe[0]) < 0.02f && kotlin.math.abs(y0 - lastSwipe[1]) < 0.02f && kotlin.math.abs(y1 - lastSwipe[2]) < 0.02f)
         lastSwipe = floatArrayOf(x, y0, y1, ms.toFloat())
-        lastSwipeDesc = "横${(x * 100).toInt()}% ${(y0 * 100).toInt()}→${(y1 * 100).toInt()}% ${ms}ms"
+        lastSwipeDesc = "下 ${((y0 - y1) * 100).toInt()}% ${ms}ms 横${(x * 100).toInt()}%"
         return svc.swipe(x, y0, y1, ms, hold, rf(-0.04f, 0.04f), rf(-0.05f, 0.05f))
     }
 
@@ -445,6 +493,8 @@ object Collector {
             var newSincePage = 0
             var round = 0
             var everMoved = false
+            // v1.2.14 上へ戻った後、新しい商品が出る所まで下へ進む間は「新規なし」に数えない回数
+            var recover = 0
             var preferred = 0
             val t0 = System.currentTimeMillis()
             var rr = svc.readNodes(READ_MAX_NODES)
@@ -517,7 +567,9 @@ object Collector {
                 pr.soldMissed.take(3).forEach { CollectState.log("売り切れ漏れ ${it.take(160)}") }
                 svc.setCollectCount(CollectState.count())
 
-                if (nNew == 0) noNew++ else { noNew = 0; newSincePage += nNew }
+                if (nNew > 0) { noNew = 0; newSincePage += nNew; recover = 0 }
+                else if (recover > 0) recover--
+                else noNew++
                 if (round >= MAX_ROUNDS || System.currentTimeMillis() - t0 > MAX_MS) { reason = "上限"; break }
                 if (stopReq) { reason = "止める"; break }
 
@@ -530,7 +582,13 @@ object Collector {
                     // v1.2.11 人が見る速さ：速さの上限・たまの休憩・毎回違う間隔・たまに少し戻る
                     pace.beforeScroll(CollectState.count() - n0, p0)
                     if (stopReq) { reason = "止める"; break }
-                    pace.maybeScrollBack(svc)
+                    val back = pace.maybeScrollBack(svc)
+                    if (back > 0f) {
+                        // 戻った分＋2回は新規なしでも止めない（戻った所の商品は重複として数える）
+                        recover = kotlin.math.ceil(back / 0.35f).toInt() + 2
+                        prev = HashMap()
+                        if (stopReq) { reason = "止める"; break }
+                    }
                     val before = sig(rr)
                     val beforeN = rr.nodes.size
                     var moved = false
@@ -553,13 +611,14 @@ object Collector {
                         val ev = svc.scrolledEvents - ev0
                         rr = after
                         if (changed || fresh > 0) {
-                            CollectState.log("スクロール 間隔${pace.lastGap}ms ${MOVES[i]}${if (i % 2 == 0) "(" + lastSwipeDesc + ")" else ""} 動いた 文字$beforeN→${after.nodes.size} 新しい商品$fresh 待ち${waited}ms 通知$ev")
+                            pace.forwardDone()
+                            CollectState.log("${if (i % 2 == 0) lastSwipeDesc else "下 " + MOVES[i]} 間隔${pace.lastGap}ms 動いた 文字$beforeN→${after.nodes.size} 新しい商品$fresh 待ち${waited}ms 通知$ev")
                             preferred = i
                             moved = true
                             everMoved = true
                             break
                         }
-                        CollectState.log("スクロール ${MOVES[i]} 動かず${if (accepted) "" else "(受け付けず)"} 文字$beforeN→${after.nodes.size} 新しい商品0 待ち${waited}ms 通知$ev")
+                        CollectState.log("${if (i % 2 == 0) lastSwipeDesc else "下 " + MOVES[i]} 動かず${if (accepted) "" else "(受け付けず)"} 文字$beforeN→${after.nodes.size} 新しい商品0 待ち${waited}ms 通知$ev")
                     }
                     if (stopReq) { reason = "止める"; break }
                     if (moved) continue
