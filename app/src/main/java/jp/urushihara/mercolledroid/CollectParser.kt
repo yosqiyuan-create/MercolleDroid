@@ -55,6 +55,10 @@ class Item(val name: String, val price: Int, val mark: String, val site: String 
 
 class ParsedRead(
     val items: List<Item>,
+    /** 値段らしい数字がある商品カード（押せる部品）の数。取出の数と比べる用 */
+    val cards: Int,
+    /** 値段らしい数字があるのに商品を取り出せなかったカードの文字（ログで確かめる用） */
+    val missed: List<String>,
     /** 除外した物（ヤフーフリマのヤフオク差し込み、ヤフオクの製品カタログ欄など）。重複を除くための鍵 */
     val excluded: List<String>,
     /** 件数表示など（ログに出す） */
@@ -102,23 +106,46 @@ object CollectParser {
             if (t !in list) list += t
         }
 
-        for (raw in groups.values) {
-            val strs = mergeYen(raw)
+        var cards = 0
+        val missed = ArrayList<String>()
+        for ((g, raw) in groups) {
+            val strs = mergeYen(raw, site)
+            val i0 = items.size
+            val e0 = excluded.size
             parseGroup(strs, site, closed, items, excluded)
+            if (g.startsWith("c")) {
+                val joined = strs.joinToString(" ")
+                if (PRICE.containsMatchIn(joined) || BARE_IN.containsMatchIn(joined)) {
+                    cards++
+                    if (items.size == i0 && excluded.size == e0) missed += joined
+                }
+            }
         }
-        return ParsedRead(items, excluded, notes.toList())
+        return ParsedRead(items, cards, missed, excluded, notes.toList())
     }
 
-    /** 「¥」と「4,800」が別々の文字になっている時はつなげる */
-    private fun mergeYen(raw: List<String>): List<String> {
+    private val BARE = Regex("^[0-9]{1,3}(,[0-9]{3})+$")
+    private val BARE_IN = Regex("[0-9]{1,3}(,[0-9]{3})+")
+
+    /**
+     * 「¥」と「4,800」が別々の文字になっている時はつなげる（間に1つ挟まっていてもよい）。
+     * メルカリで値段が「4,800」だけ（¥ が画面の飾りで文字に無い）の時は、そのカードに他の値段が無ければ値段と見る（v1.2.1）
+     */
+    private fun mergeYen(raw: List<String>, site: Site): List<String> {
         val out = ArrayList<String>()
-        var i = 0
-        while (i < raw.size) {
+        val used = HashSet<Int>()
+        for (i in raw.indices) {
+            if (i in used) continue
             val s = raw[i]
-            if ((s == "¥" || s == "￥") && i + 1 < raw.size && raw[i + 1].matches(Regex("[0-9][0-9,]*"))) {
-                out += "¥" + raw[i + 1]; i += 2; continue
+            if (s == "¥" || s == "￥") {
+                val j = (i + 1..minOf(i + 2, raw.size - 1)).firstOrNull { it !in used && raw[it].matches(Regex("[0-9][0-9,]*")) }
+                if (j != null) { used += j; out += "¥" + raw[j]; continue }
             }
-            out += s; i++
+            out += s
+        }
+        if (site == Site.MERCARI && out.none { PRICE.containsMatchIn(it) }) {
+            val k = out.indexOfFirst { BARE.matches(it.trim()) }
+            if (k >= 0) out[k] = "¥" + out[k].trim()
         }
         return out
     }
@@ -206,7 +233,9 @@ object CollectParser {
     /** 商品名にできる文字なら整えて返す */
     fun nameOf(raw: String): String? {
         var s = raw.replace(Regex("[\\r\\n]+"), " ").trim()
-        s = s.replace(Regex("(の)?(商品)?画像$"), "").trim()
+        // メルカリ Web 版の「◯◯の画像 売り切れ」等の飾りを外す（v1.2.1）
+        s = s.replace(Regex("の(サムネイル)?画像"), " ").replace(Regex("(商品)?画像$"), "")
+        s = s.replace(Regex("売り切れ|SOLD OUT|SOLD|sold"), " ").replace(Regex("\\s+"), " ").trim()
         s = s.replace(CUT_TAIL, "").trim()
         s = s.trim(' ', '　', '|', '｜', '/', '・', ',', '、')
         if (s.length < 3) return null

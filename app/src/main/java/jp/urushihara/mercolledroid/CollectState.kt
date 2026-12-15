@@ -87,8 +87,12 @@ object CollectState {
     }
 
     /** 新規12件 重複3件 除外2件 3分12秒 45.0件/分 */
-    fun summary(): String =
-        "新規${count()}件 重複${dup}件 除外${excluded}件 ${CaptureState.duration(elapsedMs())} ${"%.1f".format(perMinute())}件/分"
+    fun summary(): String {
+        val (normal, sold, auc) = synchronized(this) {
+            Triple(items.count { it.mark.isEmpty() }, items.count { "売り切れ" in it.mark || "落札" in it.mark }, items.count { "オークション" in it.mark })
+        }
+        return "新規${count()}件(通常$normal 売切$sold オク$auc) 重複${dup}件 除外${excluded}件 ${CaptureState.duration(elapsedMs())} ${"%.1f".format(perMinute())}件/分"
+    }
 
     /** 画面に出す一覧（商品名 / 値段 / 印 / サイト / 検索ワード） */
     fun listText(): String = synchronized(this) {

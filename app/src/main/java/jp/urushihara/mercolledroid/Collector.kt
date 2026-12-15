@@ -42,14 +42,32 @@ object Collector {
         // 収集中は「戻る」「収集開始」を出さない（撮影と同じく、終わったらこのアプリへ戻る）
         FleaTarget.endViewing(svc)
         CollectState.begin(site.label, word)
+        // v1.2.1 ログの先頭は前に出ているアプリ（Chrome で開けているか一目で分かるように）
+        val front = svc.frontPackage()
+        CollectState.log("アプリ ${svc.appLabel(front)} (${front ?: "不明"})${if (front == FleaTarget.CHROME) "" else " Chromeではない"}")
         CollectState.log("開始 ${site.label} $word${if (closed) " 落札相場" else ""}")
         url?.let { CollectState.log("URL $it") }
-        svc.frontPackage()?.let { CollectState.log("アプリ $it") }
         svc.showCollectOverlay { stopReq = true }
         Thread({ run(svc, site, closed) }, "collector").start()
     }
 
     fun stop() { stopReq = true }
+
+    /** 画面が動いたかを見る目印：見えている文字とその縦位置 */
+    private fun sig(rr: ScrollService.ReadResult): Int =
+        rr.nodes.filter { it.visible }.joinToString("\u0001") { it.text + "@" + it.top }.hashCode()
+
+    private fun visibleCount(rr: ScrollService.ReadResult) = rr.nodes.count { it.visible }
+
+    /** スクロールのやり方（効いた物を次から先に使う） */
+    private val MOVES = listOf("次へスクロール", "スワイプ6割", "スワイプ8.5割", "はじく")
+
+    private fun doMove(svc: ScrollService, i: Int): Boolean = when (i) {
+        0 -> svc.scrollForward()
+        1 -> svc.swipeUpBlocking(0.6f)
+        2 -> svc.swipeUpBlocking(0.85f)
+        else -> svc.flingUp()
+    }
 
     private fun run(svc: ScrollService, site: Site, closed: Boolean) {
         var reason = ""
@@ -63,11 +81,13 @@ object Collector {
             var page = 1
             var newSincePage = 0
             var round = 0
+            var everMoved = false
+            var preferred = 0
             val t0 = System.currentTimeMillis()
+            var rr = svc.readNodes(READ_MAX_NODES)
             while (true) {
                 if (stopReq) { reason = "止める"; break }
                 round++
-                val rr = svc.readNodes(READ_MAX_NODES)
                 val pr = CollectParser.parse(rr.nodes, site, closed)
 
                 // 同じ読みの中で同じ物が何個あるか。前の読みにも同じ数あれば、同じ物を読み直しただけ
@@ -93,35 +113,69 @@ object Collector {
                 CollectState.dup += nDup
                 CollectState.excluded = excludedKeys.size
                 pr.notes.forEach { if (notes.add(it)) CollectState.log("件数 $it") }
-                CollectState.log("読み$round 文字${rr.nodes.size} 取出${pr.items.size} 新規$nNew 重複$nDup 除外$nEx 計${CollectState.count()}")
+                val sold = pr.items.count { "売り切れ" in it.mark || "落札" in it.mark }
+                val auc = pr.items.count { "オークション" in it.mark }
+                val normal = pr.items.size - pr.items.count { it.mark.isNotEmpty() }
+                CollectState.log(
+                    "読み$round 文字${rr.nodes.size} 見える${visibleCount(rr)} カード${pr.cards} 取出${pr.items.size}" +
+                        "(通常$normal 売切$sold オク$auc) 未取出${pr.missed.size} 新規$nNew 重複$nDup 除外$nEx 計${CollectState.count()}"
+                )
+                pr.missed.take(3).forEach { CollectState.log("未取出 ${it.take(160)}") }
                 svc.setCollectCount(CollectState.count())
 
                 if (nNew == 0) noNew++ else { noNew = 0; newSincePage += nNew }
                 if (round >= MAX_ROUNDS || System.currentTimeMillis() - t0 > MAX_MS) { reason = "上限"; break }
                 if (stopReq) { reason = "止める"; break }
 
-                if (noNew >= NO_NEW_LIMIT) {
-                    // 次のページへ（前のページで1件も増えなかった時は進まない）
-                    if (site.paged && page < MAX_PAGES && !(page > 1 && newSincePage == 0)) {
-                        val next = findNext(rr.nodes)
-                        if (next == null) CollectState.log("次のページ なし")
-                        else if (svc.clickNode(next)) {
-                            page++
-                            CollectState.log("次のページ $page「${next.text}」")
-                            newSincePage = 0
-                            noNew = 0
-                            prev = HashMap()
-                            sleepUnlessStopped(WAIT_AFTER_PAGE_MS)
-                            continue
-                        } else CollectState.log("次のページ 押せず「${next.text}」")
+                // 画面が動いた上で新規が3回続けて出なかった、または画面がもう動かない（一番下）
+                var atEnd = noNew >= NO_NEW_LIMIT
+                if (!atEnd) {
+                    // スクロールして、前後の読みで画面が動いたか確かめる。動かなければやり方を変えて試す
+                    val before = sig(rr)
+                    val beforeN = rr.nodes.size
+                    var moved = false
+                    for (t in 0 until MOVES.size) {
+                        if (stopReq) break
+                        val i = (preferred + t) % MOVES.size
+                        val accepted = doMove(svc, i)
+                        sleepUnlessStopped(WAIT_AFTER_SCROLL_MS)
+                        val after = svc.readNodes(READ_MAX_NODES)
+                        if (sig(after) != before) {
+                            CollectState.log("スクロール ${MOVES[i]} 文字$beforeN→${after.nodes.size}")
+                            rr = after
+                            preferred = i
+                            moved = true
+                            everMoved = true
+                            break
+                        }
+                        CollectState.log("スクロール ${MOVES[i]} 動かず${if (accepted) "" else "(受け付けず)"} 文字$beforeN→${after.nodes.size}")
+                        rr = after
                     }
-                    reason = "最後"
-                    break
+                    if (stopReq) { reason = "止める"; break }
+                    if (!moved) {
+                        if (!everMoved) { reason = "スクロール不可"; break }
+                        atEnd = true
+                    }
                 }
+                if (!atEnd) continue
 
-                val how = if (svc.scrollForward()) "" else if (svc.swipeUpBlocking(0.8f)) "スワイプ" else "スクロール不可"
-                if (how.isNotEmpty()) CollectState.log("スクロール $how")
-                sleepUnlessStopped(WAIT_AFTER_SCROLL_MS)
+                // 次のページへ（前のページで1件も増えなかった時は進まない）
+                if (site.paged && page < MAX_PAGES && !(page > 1 && newSincePage == 0)) {
+                    val next = findNext(rr.nodes)
+                    if (next == null) CollectState.log("次のページ なし")
+                    else if (svc.clickNode(next)) {
+                        page++
+                        CollectState.log("次のページ $page「${next.text}」")
+                        newSincePage = 0
+                        noNew = 0
+                        prev = HashMap()
+                        sleepUnlessStopped(WAIT_AFTER_PAGE_MS)
+                        rr = svc.readNodes(READ_MAX_NODES)
+                        continue
+                    } else CollectState.log("次のページ 押せず「${next.text}」")
+                }
+                reason = if (noNew >= NO_NEW_LIMIT) "最後(新規なし${NO_NEW_LIMIT}回)" else "最後(一番下)"
+                break
             }
         } catch (t: Throwable) {
             reason = "エラー"

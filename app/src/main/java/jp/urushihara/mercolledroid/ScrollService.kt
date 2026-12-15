@@ -118,6 +118,14 @@ class ScrollService : AccessibilityService() {
         return dispatchAndWait(second)
     }
 
+    /** v1.2.1 指ではじく（速く短くなぞって離す。慣性で大きく進む）。スクロールが効かない時の最後の手 */
+    fun flingUp(): Boolean {
+        val (w, h) = screenSize()
+        val x = w * 0.5f
+        val path = Path().apply { moveTo(x, h * 0.8f); lineTo(x, h * 0.25f) }
+        return dispatchAndWait(GestureDescription.StrokeDescription(path, 0, 180))
+    }
+
     private fun dispatchAndWait(stroke: GestureDescription.StrokeDescription): Boolean {
         val latch = CountDownLatch(1)
         var ok = false
@@ -642,7 +650,7 @@ class ScrollService : AccessibilityService() {
         }.start()
     }
 
-    private fun appLabel(pkg: String?): String {
+    fun appLabel(pkg: String?): String {
         if (pkg.isNullOrEmpty()) return "(不明)"
         return try {
             packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()

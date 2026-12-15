@@ -146,6 +146,16 @@ object FleaTarget {
             .addCategory(Intent.CATEGORY_BROWSABLE)
             .putExtra(android.provider.Browser.EXTRA_APPLICATION_ID, c.packageName)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            .also { if (url.startsWith("http") && hasChrome(c)) it.setPackage(CHROME) }
+    }
+
+    /** v1.2.1 フリマは必ず Chrome で開く（メルカリ等のアプリに横取りされないように。裏の文字の形は Chrome の Web 版で確かめた） */
+    const val CHROME = "com.android.chrome"
+
+    fun hasChrome(c: Context): Boolean = try {
+        c.packageManager.getApplicationInfo(CHROME, 0).enabled
+    } catch (_: Throwable) {
+        false
     }
 
     private fun prefs(c: Context) = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
