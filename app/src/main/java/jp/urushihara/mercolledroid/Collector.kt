@@ -43,7 +43,7 @@ object Collector {
      *  - たまに5〜15秒眺める・数十秒（20〜50秒）止まる、3〜7分に1回は1〜3分じっと見る。休憩中はログに「休憩◯秒」
      *  - たまに少し上へ戻る
      *  - 速さが1分150件を超えそうなら待つ（「速さ調整◯秒」）
-     *  - 「次のページ」はページの最後まで読んでから数秒（2〜6秒）置いて押す
+     *  - 「次のページ」はページの最後まで読んでから10〜30秒（毎回違う時間）置いて押す（v1.2.13）
      */
     private val pace = Pace()
 
@@ -85,9 +85,15 @@ object Collector {
             sleepUnlessStopped(rl(800, 2000))
         }
 
+        /** v1.2.13 「次のページ」の前は10〜30秒、毎回違う時間（前回と1秒以上ずらす）待つ */
+        private var lastPageWait = 0L
+
         fun beforeNextPage() {
-            val w = rl(2000, 6000)
-            CollectState.log("次のページの前に${w / 1000}秒待つ")
+            var w: Long
+            var tries = 0
+            do { w = rl(10_000, 30_000); tries++ } while (tries < 10 && kotlin.math.abs(w - lastPageWait) < 1000)
+            lastPageWait = w
+            CollectState.log("次のページまで${w / 1000}秒")
             sleepUnlessStopped(w)
         }
 
