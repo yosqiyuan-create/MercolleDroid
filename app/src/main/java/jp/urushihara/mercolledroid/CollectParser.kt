@@ -59,6 +59,11 @@ class ParsedRead(
     val cards: Int,
     /** 値段らしい数字があるのに商品を取り出せなかったカードの文字（ログで確かめる用） */
     val missed: List<String>,
+    /** v1.2.4 画面の中の「売り切れ」表示の数（カード単位）と、そのうち商品カードの外にあった数 */
+    val soldShown: Int = 0,
+    val soldOutside: Int = 0,
+    /** 「売り切れ」表示があるのに売り切れの印が付かなかったカードの文字（確かめる用） */
+    val soldMissed: List<String> = emptyList(),
     /** 除外した物（ヤフーフリマのヤフオク差し込み、ヤフオクの製品カタログ欄など）。重複を除くための鍵 */
     val excluded: List<String>,
     /** 件数表示など（ログに出す） */
@@ -121,7 +126,26 @@ object CollectParser {
                 }
             }
         }
-        return ParsedRead(items, cards, missed, excluded, notes.toList())
+        // v1.2.4 売り切れ表示の数（カードごとに1つ）。カードの外にある物は別に数える
+        var soldShown = 0
+        var soldOutside = 0
+        val soldMissed = ArrayList<String>()
+        for ((g, raw) in groups) {
+            if (raw.none { SOLD.containsMatchIn(it) }) continue
+            soldShown++
+            if (!g.startsWith("c")) { soldOutside++; continue }
+        }
+        // 売り切れ表示のあるカードなのに、取り出した商品に売り切れの印が無い物
+        val soldItems = items.count { "売り切れ" in it.mark }
+        if (soldShown - soldOutside > soldItems) {
+            for ((g, raw) in groups) {
+                if (!g.startsWith("c") || raw.none { SOLD.containsMatchIn(it) }) continue
+                val j = raw.joinToString(" ")
+                val nm = items.firstOrNull { norm(j).contains(norm(it.name)) }
+                if (nm == null || "売り切れ" !in nm.mark) soldMissed += j
+            }
+        }
+        return ParsedRead(items, cards, missed, excluded = excluded, notes = notes.toList(), soldShown = soldShown, soldOutside = soldOutside, soldMissed = soldMissed)
     }
 
     private val BARE = Regex("^[0-9]{1,3}(,[0-9]{3})+$")
@@ -234,7 +258,9 @@ object CollectParser {
     fun nameOf(raw: String): String? {
         var s = raw.replace(Regex("[\\r\\n]+"), " ").trim()
         // メルカリ Web 版の「◯◯の画像 売り切れ」等の飾りを外す（v1.2.1）
-        s = s.replace(Regex("の(サムネイル)?画像"), " ").replace(Regex("(商品)?画像$"), "")
+        s = s.replace(Regex("の?(サムネイル|画像)(画像)?"), " ").replace(Regex("(商品)?画像$"), "")
+        // v1.2.4 名前の後ろに付いた値段（「◯◯のサムネイル ¥5,999」）から後ろは落とす。値段は値段の欄にある
+        PRICE.find(s)?.let { m -> if (m.range.first > 0) s = s.substring(0, m.range.first) }
         s = s.replace(Regex("売り切れ|SOLD OUT|SOLD|sold"), " ").replace(Regex("\\s+"), " ").trim()
         s = s.replace(CUT_TAIL, "").trim()
         s = s.trim(' ', '　', '|', '｜', '/', '・', ',', '、')

@@ -411,7 +411,8 @@ class MainActivity : Activity() {
     private fun render() {
         val st = CaptureState
         val active = st.isActive
-        startBtn.visibility = if (active) View.GONE else View.VISIBLE
+        // v1.2.4 撮影の入口（「撮影開始」）は出さない。撮影と OCR の機能そのものは残す（撮影中の「止める」は出す）
+        startBtn.visibility = View.GONE
         stopBtn.visibility = if (active) View.VISIBLE else View.GONE
 
         val phase = when (st.phase) {

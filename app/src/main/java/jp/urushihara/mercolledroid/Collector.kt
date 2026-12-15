@@ -141,6 +141,9 @@ object Collector {
                         "(通常$normal 売切$sold オク$auc) 未取出${pr.missed.size} 新規$nNew 重複$nDup 除外$nEx 計${CollectState.count()}"
                 )
                 pr.missed.take(3).forEach { CollectState.log("未取出 ${it.take(160)}") }
+                // v1.2.4 売り切れの読み取り漏れを確かめる用：画面の中の「売り切れ」表示の数と、売り切れの印を付けた数
+                CollectState.log("売り切れ表示${pr.soldShown}(カード外${pr.soldOutside}) 売切取出$sold")
+                pr.soldMissed.take(3).forEach { CollectState.log("売り切れ漏れ ${it.take(160)}") }
                 svc.setCollectCount(CollectState.count())
 
                 if (nNew == 0) noNew++ else { noNew = 0; newSincePage += nNew }
