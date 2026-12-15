@@ -138,8 +138,10 @@ class CaptureService : Service() {
                 ScrollService.instance?.setOverlayCount(n)
             }
             CaptureState.finished(byEnd = endedByScreenEnd || n >= MAX_SHOTS)
+            recordTiming(stopped = !(endedByScreenEnd || n >= MAX_SHOTS))
         } catch (e: Throwable) {
             CaptureState.failed(App.fullText(e, "撮影中のエラー"))
+            recordTiming(stopped = true)
         } finally {
             // 開始待ちの途中で止めた時なども、「撮影中」のまま残さない（残ると「戻る」と「撮影開始」が出なくなる）
             if (CaptureState.isActive) CaptureState.finished(byEnd = false)
@@ -282,6 +284,31 @@ class CaptureService : Service() {
 
     private fun normalize(s: String): String =
         java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFKC).lowercase().replace(Regex("[\\s　]+"), "")
+
+    /**
+     * 撮影の時間を残す（v1.1.6）：
+     *  - メルコレへ渡す（ShotHandoff の info。メルコレが window.__mercolleShotInfo から読んでログと確認画面に出す）
+     *  - このアプリの撮影ログ（最近 50 回分。上の帯の撮影結果を長押しでコピー）
+     */
+    private fun recordTiming(stopped: Boolean) {
+        try {
+            val st = CaptureState
+            if (st.startedAt == 0L) return
+            val info = org.json.JSONObject()
+                .put("count", st.count)
+                .put("startedAt", st.startedAt)
+                .put("endedAt", st.endedAt)
+                .put("ms", st.elapsedMs())
+                .put("stopped", stopped)
+            ShotHandoff.setInfo(this, info.toString())
+            val f = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.JAPAN)
+            ShotHandoff.appendLog(
+                this,
+                "${f.format(Date(st.startedAt))} 〜 ${f.format(Date(st.endedAt))}　${st.summary()}"
+            )
+        } catch (_: Throwable) {
+        }
+    }
 
     private fun fleaInFront(): Boolean = ScrollService.instance?.isOtherAppInFront() == true
 

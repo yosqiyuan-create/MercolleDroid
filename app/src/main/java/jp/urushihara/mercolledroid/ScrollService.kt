@@ -184,12 +184,31 @@ class ScrollService : AccessibilityService() {
             (getSystemService(Context.WINDOW_SERVICE) as WindowManager).addView(box, lp)
             overlay = box
             countView = count
+            overlayCount = 0
+            main.removeCallbacks(overlayTicker)
+            main.post(overlayTicker)
             removeBackButtonNow()
         }
     }
 
+    private var overlayCount = 0
+
+    /** 浮動ボタンの「13枚 0:52」（v1.1.6：枚数と経過時間。1秒ごとに時間を進める） */
     fun setOverlayCount(n: Int) {
-        main.post { countView?.text = "${n}枚" }
+        main.post { overlayCount = n; showOverlayText() }
+    }
+
+    private fun showOverlayText() {
+        val ms = CaptureState.elapsedMs()
+        countView?.text = if (ms > 0) "${overlayCount}枚 ${CaptureState.clock(ms)}" else "${overlayCount}枚"
+    }
+
+    private val overlayTicker = object : Runnable {
+        override fun run() {
+            if (overlay == null) return
+            showOverlayText()
+            main.postDelayed(this, 1000)
+        }
     }
 
     /** 撮る瞬間だけ浮動ボタンを消す（写真に写り込まないように）。表示が切り替わるまで待つ */

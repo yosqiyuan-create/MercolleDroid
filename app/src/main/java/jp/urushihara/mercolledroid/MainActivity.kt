@@ -210,6 +210,16 @@ class MainActivity : Activity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             setTextColor(Color.rgb(33, 33, 33))
             setPadding(0, 0, dp(10f), 0)
+            // 長押しで撮影ログ（開始・終了の時刻、枚数、時間、枚/分。最近50回分）をコピー
+            setOnLongClickListener {
+                val log = ShotHandoff.log(this@MainActivity)
+                if (log.isNotEmpty()) {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("MercolleDroid capture log", log))
+                    Toast.makeText(this@MainActivity, "撮影ログをコピーしました", Toast.LENGTH_SHORT).show()
+                }
+                true
+            }
         }
         bar.addView(statusView)
         startBtn = barButton("撮影開始", Color.rgb(198, 40, 40)).apply { setOnClickListener { onStartPressed() } }
@@ -300,7 +310,15 @@ class MainActivity : Activity() {
             CaptureState.Phase.STOPPED -> "止めました"
             CaptureState.Phase.ERROR -> "止まりました"
         }
-        val text = if (phase.isNotEmpty() && (active || updateNote == null)) "${st.count}枚　$phase" else (updateNote ?: "")
+        // 撮影が終わった後は結果の一行（撮影終了 279枚 19分30秒（14.3枚/分））。撮影中は枚数と経過時間
+        val capText = when (st.phase) {
+            CaptureState.Phase.DONE, CaptureState.Phase.STOPPED ->
+                if (st.startedAt > 0) st.summary() else "${st.count}枚　$phase"
+            CaptureState.Phase.ERROR -> if (st.startedAt > 0) st.summary() else "${st.count}枚　$phase"
+            CaptureState.Phase.RUNNING -> "${st.count}枚 ${CaptureState.clock(st.elapsedMs())}　$phase"
+            else -> if (phase.isEmpty()) "" else "${st.count}枚　$phase"
+        }
+        val text = if (capText.isNotEmpty() && (active || updateNote == null)) capText else (updateNote ?: "")
         statusView.text = text
         statusView.visibility = if (text.isEmpty()) View.GONE else View.VISIBLE
         updateBtn.isEnabled = !Updater.busy && !active
@@ -562,7 +580,8 @@ class MainActivity : Activity() {
         importing = true
         servedShots = shots
         val names = JSONArray().also { a -> shots.forEach { a.put(it.name) } }
-        web.evaluateJavascript(importJs(shots.size, names.toString()), null)
+        val info = ShotHandoff.info(this) ?: "null"
+        web.evaluateJavascript(importJs(shots.size, names.toString(), info), null)
     }
 
     private fun serveShot(url: String): WebResourceResponse? {
@@ -729,8 +748,8 @@ class MainActivity : Activity() {
         private const val REQ_FILE = 3
         private const val REQ_STORAGE_FIRST = 4
 
-        private fun importJs(n: Int, namesJson: String): String = """
-            (function (n, names) {
+        private fun importJs(n: Int, namesJson: String, infoJson: String): String = """
+            (function (n, names, info) {
               var B = ${JSONArray().put(SHOT_PREFIX).toString().removePrefix("[").removeSuffix("]")};
               var wait = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
               (async function () {
@@ -752,6 +771,8 @@ class MainActivity : Activity() {
                   }
                   var tab = document.querySelector('button[data-tab="import"]');
                   if (tab) tab.click();
+                  // 撮影の時間（v1.1.6）：メルコレがログと確認画面に出し、取り込み後に消す
+                  if (info) window.__mercolleShotInfo = info;
                   inp.files = dt.files;
                   inp.dispatchEvent(new Event('change', { bubbles: true }));
                   MercolleDroid.importDone(n);
@@ -759,7 +780,7 @@ class MainActivity : Activity() {
                   MercolleDroid.importFailed(String((e && e.stack) || e));
                 }
               })();
-            })($n, $namesJson);
+            })($n, $namesJson, $infoJson);
         """.trimIndent()
     }
 }

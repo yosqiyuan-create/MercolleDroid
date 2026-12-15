@@ -33,6 +33,30 @@ object ShotHandoff {
 
     @Synchronized
     fun clear(c: Context) {
-        c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(KEY).commit()
+        c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(KEY).remove(KEY_INFO).commit()
     }
+
+    private const val KEY_INFO = "info"
+    private const val KEY_LOG = "capture_log"
+
+    /** 撮影の時間（JSON：count, startedAt, endedAt, ms, stopped）。メルコレへ写真と一緒に渡す */
+    @Synchronized
+    fun setInfo(c: Context, json: String) {
+        c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_INFO, json).commit()
+    }
+
+    @Synchronized
+    fun info(c: Context): String? = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_INFO, null)
+
+    /** 撮影ログ（新しい順に最大 50 行） */
+    @Synchronized
+    fun appendLog(c: Context, line: String) {
+        val p = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val cur = p.getString(KEY_LOG, "") ?: ""
+        val lines = (listOf(line) + cur.split('\n').filter { it.isNotBlank() }).take(50)
+        p.edit().putString(KEY_LOG, lines.joinToString("\n")).commit()
+    }
+
+    @Synchronized
+    fun log(c: Context): String = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_LOG, "") ?: ""
 }
