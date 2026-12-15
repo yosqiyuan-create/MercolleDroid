@@ -1,12 +1,19 @@
 package jp.urushihara.mercolledroid
 
+import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import org.json.JSONObject
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/** v1.2.0 裏の文字で集めた結果とログ。メモリに持ち、終わった時に結果をファイルへ保存する（Collector） */
+/**
+ * v1.2.0 裏の文字で集めた結果とログ。
+ * v1.2.2：アプリが途中で落ちたり端末に止められたりしても結果とログを出し直せるよう、
+ * 1件・1行ごとにアプリの中のファイル（files/collect/）にも書く（外へは送らない。次の収集開始で書き直す）。
+ */
 object CollectState {
     enum class Phase { IDLE, RUNNING, DONE }
 
@@ -25,6 +32,20 @@ object CollectState {
     @Volatile var dup = 0
     @Volatile var excluded = 0
     @Volatile var savedPath: String? = null
+    /** 止まった理由（最後まで集めた／止めるを押した／スクロールが動かなかった／エラー…） */
+    @Volatile var reason = ""
+        private set
+    /** エラーで止まった時の全文（画面のエラー欄に出す） */
+    @Volatile var errorText: String? = null
+    /** 結果画面を「閉じる」で閉じたか・ログを「隠す」で隠したか（開き直しても覚えておく） */
+    @Volatile var resultClosed = false
+        private set
+    @Volatile var logHidden = false
+        private set
+
+    fun closeResult() { resultClosed = true; writeState(); changed() }
+    fun hideLog() { logHidden = true; writeState(); changed() }
+
     /** 表示を作り直すかどうかの目印（増えたら変わった） */
     @Volatile var version = 0
         private set
@@ -44,34 +65,115 @@ object CollectState {
     private val timeFmt get() = SimpleDateFormat("HH:mm:ss", Locale.JAPAN)
     private val dateFmt get() = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.JAPAN)
 
+    // ---------- アプリの中のファイル ----------
+    @Volatile private var dir: File? = null
+
+    fun init(c: Context) {
+        if (dir == null) dir = File(c.applicationContext.filesDir, "collect").apply { mkdirs() }
+    }
+
+    private fun f(name: String): File? = dir?.let { File(it, name) }
+
+    private fun writeState() {
+        try {
+            val o = JSONObject()
+                .put("phase", phase.name).put("site", site).put("word", word)
+                .put("startedAt", startedAt).put("endedAt", endedAt)
+                .put("dup", dup).put("excluded", excluded)
+                .put("savedPath", savedPath ?: "").put("reason", reason).put("error", errorText ?: "")
+                .put("resultClosed", resultClosed).put("logHidden", logHidden)
+            f("state.json")?.writeText(o.toString())
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun appendFile(name: String, line: String) {
+        try { f(name)?.appendText(line + "\n") } catch (_: Throwable) {}
+    }
+
+    private fun esc(s: String) = s.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ')
+
+    /**
+     * 前の収集の結果とログを読み直す（アプリが開き直された時）。
+     * 収集中のまま終わっていなければ true（途中で落ちた・止められた）。
+     */
+    fun restoreIfNeeded(): Boolean = synchronized(this) {
+        if (phase != Phase.IDLE) return false
+        val st = f("state.json") ?: return false
+        if (!st.exists()) return false
+        try {
+            val o = JSONObject(st.readText())
+            site = o.optString("site"); word = o.optString("word")
+            startedAt = o.optLong("startedAt"); endedAt = o.optLong("endedAt")
+            dup = o.optInt("dup"); excluded = o.optInt("excluded")
+            savedPath = o.optString("savedPath").ifEmpty { null }
+            reason = o.optString("reason")
+            errorText = o.optString("error").ifEmpty { null }
+            resultClosed = o.optBoolean("resultClosed")
+            logHidden = o.optBoolean("logHidden")
+            items.clear(); log.clear()
+            f("items.tsv")?.takeIf { it.exists() }?.readLines()?.forEach { l ->
+                val p = l.split('\t')
+                if (p.size >= 6) items += CItem(p[0], p[1].toIntOrNull() ?: 0, p[2], p[3], p[4], p[5].toLongOrNull() ?: 0)
+            }
+            f("log.txt")?.takeIf { it.exists() }?.readLines()?.let { log += it }
+            val wasRunning = o.optString("phase") == Phase.RUNNING.name
+            if (wasRunning) { resultClosed = false; logHidden = false }
+            phase = Phase.DONE
+            changed()
+            return wasRunning
+        } catch (_: Throwable) {
+            return false
+        }
+    }
+
+    // ---------- 収集 ----------
     fun begin(site: String, word: String) {
-        synchronized(this) { items.clear(); log.clear() }
+        synchronized(this) {
+            items.clear(); log.clear()
+            try { f("items.tsv")?.delete(); f("log.txt")?.delete() } catch (_: Throwable) {}
+        }
         this.site = site
         this.word = word
         dup = 0
         excluded = 0
         savedPath = null
+        reason = ""
+        errorText = null
+        resultClosed = false
+        logHidden = false
         startedAt = System.currentTimeMillis()
         endedAt = 0
         phase = Phase.RUNNING
+        writeState()
         changed()
     }
 
     fun add(name: String, price: Int, mark: String, itemSite: String = "") {
-        synchronized(this) { items += CItem(name, price, mark, itemSite.ifEmpty { site }, word, System.currentTimeMillis()) }
+        synchronized(this) {
+            val it = CItem(name, price, mark, itemSite.ifEmpty { site }, word, System.currentTimeMillis())
+            items += it
+            appendFile("items.tsv", "${esc(it.name)}\t${it.price}\t${it.mark}\t${it.site}\t${esc(it.word)}\t${it.at}")
+        }
     }
 
     fun count(): Int = synchronized(this) { items.size }
 
     fun log(line: String) {
         val t = timeFmt.format(Date())
-        synchronized(this) { line.split('\n').forEach { log += "$t $it" } }
+        synchronized(this) {
+            line.split('\n').forEach { val l = "$t $it"; log += l; appendFile("log.txt", l) }
+            writeState()
+        }
         changed()
     }
 
+    fun setReason(r: String) { reason = r; writeState() }
+
     fun finish() {
-        endedAt = System.currentTimeMillis()
+        if (endedAt == 0L) endedAt = System.currentTimeMillis()
         phase = Phase.DONE
+        writeState()
         changed()
     }
 
@@ -86,7 +188,7 @@ object CollectState {
         return if (ms <= 0) 0.0 else count() * 60000.0 / ms
     }
 
-    /** 新規12件 重複3件 除外2件 3分12秒 45.0件/分 */
+    /** 新規12件(通常8 売切3 オク1) 重複3件 除外2件 3分12秒 45.0件/分 */
     fun summary(): String {
         val (normal, sold, auc) = synchronized(this) {
             Triple(items.count { it.mark.isEmpty() }, items.count { "売り切れ" in it.mark || "落札" in it.mark }, items.count { "オークション" in it.mark })
@@ -94,17 +196,19 @@ object CollectState {
         return "新規${count()}件(通常$normal 売切$sold オク$auc) 重複${dup}件 除外${excluded}件 ${CaptureState.duration(elapsedMs())} ${"%.1f".format(perMinute())}件/分"
     }
 
-    /** 画面に出す一覧（商品名 / 値段 / 印 / サイト / 検索ワード） */
+    private fun markLabel(m: String) = m.ifEmpty { "通常" }
+
+    /** 画面に出す一覧（商品名 / 値段 / 通常・売り切れ・オークション・落札 / サイト / 検索ワード） */
     fun listText(): String = synchronized(this) {
-        items.joinToString("\n") { "${it.name} / ¥${"%,d".format(it.price)} / ${it.mark.ifEmpty { "-" }} / ${it.site} / ${it.word}" }
+        items.joinToString("\n") { "${it.name} / ¥${"%,d".format(it.price)} / ${markLabel(it.mark)} / ${it.site} / ${it.word}" }
     }
 
     /** 1件1行・タブ区切り（商品名、値段、売り切れ、サイト、検索ワード、日時）。コピーとファイル保存で同じ */
     fun tsv(): String = synchronized(this) {
-        items.joinToString("") { "${clean(it.name)}\t${it.price}\t${it.mark}\t${it.site}\t${clean(it.word)}\t${dateFmt.format(Date(it.at))}\n" }
+        items.joinToString("") { "${esc(it.name)}\t${it.price}\t${markLabel(it.mark)}\t${it.site}\t${esc(it.word)}\t${dateFmt.format(Date(it.at))}\n" }
     }
 
     fun logText(): String = synchronized(this) { log.joinToString("\n") }
 
-    private fun clean(s: String) = s.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ')
+    fun hasLog(): Boolean = synchronized(this) { log.isNotEmpty() }
 }

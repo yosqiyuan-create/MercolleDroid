@@ -178,18 +178,51 @@ object Collector {
                 break
             }
         } catch (t: Throwable) {
-            reason = "エラー"
-            CollectState.log("エラー\n" + android.util.Log.getStackTraceString(t))
+            val text = try { App.fullText(t, "収集中にエラーが起きました") } catch (_: Throwable) { t.toString() }
+            reason = "エラー: ${t.javaClass.simpleName}: ${t.message ?: ""}"
+            try { CollectState.errorText = text; CollectState.log("エラー\n$text") } catch (_: Throwable) {}
         } finally {
-            CollectState.log("停止 $reason")
-            CollectState.finish()
-            save(svc)
-            CollectState.log(CollectState.summary())
-            CollectState.log("終了")
+            // ここで何が起きても、結果画面とログを出してこのアプリへ戻る（v1.2.2）
+            finishUp(svc, reasonLabel(reason))
             running = false
-            svc.removeOverlay()
+            try { svc.removeOverlay() } catch (_: Throwable) {}
             svc.bringAppToFront()
         }
+    }
+
+    /** 止まった理由（ログの最後と結果画面に出す） */
+    private fun reasonLabel(r: String): String = when {
+        r == "止める" -> "止めるを押した"
+        r == "スクロール不可" -> "スクロールが動かなかった"
+        r.startsWith("最後") -> "最後まで集めた" + r.removePrefix("最後")
+        r == "上限" -> "上限（${MAX_ROUNDS}回または3時間）"
+        r.isEmpty() -> "不明"
+        else -> r
+    }
+
+    /** 終わりの処理：理由→保存→件数→「終了」の順にログへ。1つ失敗しても残りは続ける */
+    private fun finishUp(c: Context, label: String) {
+        try { CollectState.setReason(label) } catch (_: Throwable) {}
+        try { CollectState.finish() } catch (_: Throwable) {}
+        try { save(c) } catch (_: Throwable) {}
+        try { CollectState.log("件数 " + CollectState.summary()) } catch (_: Throwable) {}
+        try { CollectState.log("停止理由 $label") } catch (_: Throwable) {}
+        try { CollectState.log("終了") } catch (_: Throwable) {}
+    }
+
+    /**
+     * v1.2.2 前の収集が途中のまま（アプリが落ちた・端末に止められた）なら、残っていた結果とログで締めくくる。
+     * 締めくくった時は true（呼んだ側がこのアプリの画面を出す）。
+     */
+    fun recoverIfInterrupted(c: Context): Boolean {
+        if (running) return false
+        CollectState.init(c)
+        if (!CollectState.restoreIfNeeded()) return false
+        CollectState.log("中断 アプリが途中で止まった（端末に止められた、または落ちた）")
+        val crash = try { c.getSharedPreferences("mercolledroid", Context.MODE_PRIVATE).getString("last_crash", null) } catch (_: Throwable) { null }
+        if (crash != null) { CollectState.errorText = crash; CollectState.log("エラー\n$crash") }
+        finishUp(c, "中断（アプリが途中で止まった）")
+        return true
     }
 
     private fun sleepUnlessStopped(ms: Long) {
@@ -208,7 +241,7 @@ object Collector {
 
     private fun save(c: Context) {
         val text = CollectState.tsv()
-        if (text.isEmpty()) { CollectState.log("保存 0件"); return }
+        if (text.isEmpty()) { CollectState.log("保存 0件のため保存なし"); return }
         val name = "collect_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(CollectState.startedAt)) + ".tsv"
         try {
             val bytes = text.toByteArray(Charsets.UTF_8)

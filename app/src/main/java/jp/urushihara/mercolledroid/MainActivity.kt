@@ -66,7 +66,8 @@ class MainActivity : Activity() {
     private lateinit var collectLog: TextView
     private lateinit var collectLogScroll: ScrollView
     private var collectShownVersion = -1
-    private var collectClosed = false
+    private lateinit var logBox: LinearLayout
+    private var collectErrorShown: String? = null
 
     private var pendingStart = false
     private var shownError: String? = null
@@ -93,6 +94,8 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         live = this
         setContentView(buildUi())
+        // v1.2.2 前の収集の結果とログを出す（途中で止まっていたら締めくくる）。クラッシュの全文より先に読む
+        try { Collector.recoverIfInterrupted(this) } catch (_: Throwable) {}
         App.takeCrash(this)?.let { shownError = it }
         setUpWeb()
         if (savedInstanceState == null || web.restoreState(savedInstanceState) == null) web.loadUrl(MERCOLLE_URL)
@@ -325,7 +328,7 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (resources.displayMetrics.heightPixels * 0.55f).toInt()))
         root.addView(dumpBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-        // v1.2.0 収集の結果（件数・時間、商品一覧、全コピー）とログ（全文、全コピー）
+        // v1.2.0 収集の結果（v1.2.2：「閉じる」を押すまでメルコレの代わりに画面いっぱいに出す）
         collectBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
@@ -335,23 +338,40 @@ class MainActivity : Activity() {
             }
         }
         val colHead = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        collectSummary = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+        colHead.addView(TextView(this).apply {
+            text = "収集結果"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(Color.rgb(27, 94, 32))
-            setTextIsSelectable(true)
-        }
-        colHead.addView(collectSummary, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         colHead.addView(smallButton("全コピー").apply { setOnClickListener { copyText(CollectState.tsv(), "MercolleDroid collect") } })
-        colHead.addView(smallButton("閉じる").apply { setOnClickListener { collectClosed = true; render() } })
+        colHead.addView(smallButton("閉じる").apply { setOnClickListener { CollectState.closeResult(); render() } })
         collectBox.addView(colHead)
+        collectSummary = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextColor(Color.rgb(27, 94, 32))
+            setTextIsSelectable(true)
+            setPadding(0, dp(4f), 0, dp(4f))
+        }
+        collectBox.addView(collectSummary)
         collectList = TextView(this).apply {
             setTextIsSelectable(true)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTextColor(Color.rgb(33, 33, 33))
         }
         collectBox.addView(ScrollView(this).apply { addView(collectList) },
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (resources.displayMetrics.heightPixels * 0.3f).toInt()))
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        root.addView(collectBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        // 収集のログ（全文。終わった後も残す。「隠す」で隠すだけで消さない）
+        logBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12f), dp(6f), dp(12f), dp(6f))
+            background = GradientDrawable().apply {
+                setColor(Color.rgb(245, 245, 245))
+                setStroke(dp(1f), Color.rgb(189, 189, 189))
+            }
+        }
         val logHead = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         logHead.addView(TextView(this).apply {
             text = "ログ"
@@ -360,7 +380,8 @@ class MainActivity : Activity() {
             setTextColor(Color.rgb(55, 71, 79))
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         logHead.addView(smallButton("全コピー").apply { setOnClickListener { copyText(CollectState.logText(), "MercolleDroid collect log") } })
-        collectBox.addView(logHead)
+        logHead.addView(smallButton("隠す").apply { setOnClickListener { CollectState.hideLog(); render() } })
+        logBox.addView(logHead)
         collectLog = TextView(this).apply {
             setTextIsSelectable(true)
             typeface = Typeface.MONOSPACE
@@ -368,9 +389,9 @@ class MainActivity : Activity() {
             setTextColor(Color.rgb(33, 33, 33))
         }
         collectLogScroll = ScrollView(this).apply { addView(collectLog) }
-        collectBox.addView(collectLogScroll,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (resources.displayMetrics.heightPixels * 0.18f).toInt()))
-        root.addView(collectBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        logBox.addView(collectLogScroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (resources.displayMetrics.heightPixels * 0.22f).toInt()))
+        root.addView(logBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         // メルコレ
         web = WebView(this)
@@ -430,14 +451,22 @@ class MainActivity : Activity() {
 
     private fun renderCollect() {
         val cs = CollectState
-        if (cs.phase == CollectState.Phase.RUNNING) collectClosed = false
-        val show = cs.phase != CollectState.Phase.IDLE && !collectClosed
-        collectBox.visibility = if (show) View.VISIBLE else View.GONE
+        val showResult = cs.phase != CollectState.Phase.IDLE && !cs.resultClosed
+        collectBox.visibility = if (showResult) View.VISIBLE else View.GONE
+        // 結果画面を出している間はメルコレを隠す（「閉じる」で戻る）
+        web.visibility = if (showResult) View.GONE else View.VISIBLE
+        logBox.visibility = if (cs.hasLog() && !cs.logHidden) View.VISIBLE else View.GONE
         startBtn.isEnabled = !Collector.running
-        if (!show || cs.version == collectShownVersion) return
+        // 収集のエラーは全文をエラー欄に（コピーできる）
+        cs.errorText?.let { if (it != collectErrorShown) { collectErrorShown = it; shownError = it; errorBox.visibility = View.VISIBLE; errorText.text = it } }
+        if (cs.version == collectShownVersion) return
         collectShownVersion = cs.version
         val head = if (cs.phase == CollectState.Phase.RUNNING) "収集中 " else ""
-        collectSummary.text = "$head${cs.site} ${cs.word}  ${cs.summary()}"
+        val tail = buildString {
+            if (cs.reason.isNotEmpty()) append("\n停止理由 ").append(cs.reason)
+            cs.savedPath?.let { append("\n保存 ").append(it) }
+        }
+        collectSummary.text = "$head${cs.site} ${cs.word}\n${cs.summary()}$tail"
         collectList.text = cs.listText()
         collectLog.text = cs.logText()
         // ログは一番下（最新の行）まで送る

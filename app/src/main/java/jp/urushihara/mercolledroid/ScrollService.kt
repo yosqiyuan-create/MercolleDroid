@@ -46,6 +46,10 @@ class ScrollService : AccessibilityService() {
         updateBackButton()
         main.removeCallbacks(checker)
         main.postDelayed(checker, CHECK_MS)
+        // v1.2.2 前の収集が途中で止まっていたら（アプリが落ちた・端末に止められた）、残った結果とログを出す
+        Thread {
+            try { if (Collector.recoverIfInterrupted(this)) bringAppToFront() } catch (_: Throwable) {}
+        }.start()
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
@@ -721,7 +725,8 @@ class ScrollService : AccessibilityService() {
                 val id = n.viewIdResourceName?.substringAfter(":id/") ?: ""
                 fun add(kind: String, v: CharSequence?) {
                     if (v == null || v.isBlank()) return
-                    out += RNode(kind, v.toString(), r.left, r.top, r.right, r.bottom, press, visible, cls, id, card, wi, n)
+                    // 部品そのもの（押す時に使う）は「次へ」等の短い文字の時だけ持つ（v1.2.2：メモリを食わないように）
+                    out += RNode(kind, v.toString(), r.left, r.top, r.right, r.bottom, press, visible, cls, id, card, wi, if (v.length <= 16) n else null)
                 }
                 add("表示文字", n.text)
                 add("説明文", n.contentDescription)
