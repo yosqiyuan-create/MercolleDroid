@@ -137,17 +137,20 @@ class ScrollService : AccessibilityService() {
      * v1.2.3 収集用のスワイプ。横は画面幅の [xFrac]、縦は [y0]→[y1]（画面の高さの割合）を [ms] ミリ秒でなぞる。
      * [hold] なら最後に指を少し止めて慣性で流れないようにする。なぞる間は浮動ボタンを隠す（ジェスチャーが吸われないように）。
      */
-    fun swipe(xFrac: Float, y0: Float, y1: Float, ms: Long, hold: Boolean): Boolean {
+    fun swipe(xFrac: Float, y0: Float, y1: Float, ms: Long, hold: Boolean, dxFrac: Float = 0f, bendFrac: Float = 0f): Boolean {
         val (w, h) = screenSize()
         val x = w * xFrac
+        // v1.2.11 指は真っすぐには動かない：終わりの横位置を少しずらし、途中を少し曲げる（毎回違う）
+        val xEnd = (x + w * dxFrac).coerceIn(2f, w - 2f)
+        val xMid = ((x + xEnd) / 2 + w * bendFrac).coerceIn(2f, w - 2f)
         setOverlayVisibleBlocking(false)
         try {
-            val path = Path().apply { moveTo(x, h * y0); lineTo(x, h * y1) }
+            val path = Path().apply { moveTo(x, h * y0); quadTo(xMid, h * (y0 + y1) / 2, xEnd, h * y1) }
             if (!hold) return dispatchAndWait(GestureDescription.StrokeDescription(path, 0, ms))
             val first = GestureDescription.StrokeDescription(path, 0, ms, true)
             if (!dispatchAndWait(first)) return false
-            val stay = Path().apply { moveTo(x, h * y1); lineTo(x, h * y1 + 1f) }
-            return dispatchAndWait(first.continueStroke(stay, 0, 250, false))
+            val stay = Path().apply { moveTo(xEnd, h * y1); lineTo(xEnd, h * y1 + 1f) }
+            return dispatchAndWait(first.continueStroke(stay, 0, 150L + (Math.random() * 250).toLong(), false))
         } finally {
             setOverlayVisibleBlocking(true)
         }
