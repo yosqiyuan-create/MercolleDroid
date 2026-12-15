@@ -462,7 +462,7 @@ class MainActivity : Activity() {
         cs.errorText?.let { if (it != collectErrorShown) { collectErrorShown = it; shownError = it; errorBox.visibility = View.VISIBLE; errorText.text = it } }
         if (cs.version == collectShownVersion) return
         collectShownVersion = cs.version
-        val head = if (cs.phase == CollectState.Phase.RUNNING) "収集中 " else ""
+        val head = if (cs.phase == CollectState.Phase.RUNNING) "収集中 ${cs.stage} " else ""
         val tail = buildString {
             if (cs.reason.isNotEmpty()) append("\n停止理由 ").append(cs.reason)
             cs.savedPath?.let { append("\n保存 ").append(it) }
@@ -694,19 +694,9 @@ class MainActivity : Activity() {
         return Uri.parse("https://auctions.yahoo.co.jp/closedsearch/closedsearch").buildUpon().appendQueryParameter("p", p).build()
     }
 
-    /**
-     * v1.2.9 ヤフーフリマは売れた商品だけの検索（?status=sold）を開く（漆原さん指定）。取れた商品は全部「売り切れ」
-     */
-    private fun toSoldSearch(u: Uri): Uri {
-        if (u.host != "paypayfleamarket.yahoo.co.jp") return u
-        if (!(u.path ?: "").startsWith("/search")) return u
-        val b = u.buildUpon().clearQuery()
-        for (k in u.queryParameterNames) if (k != "status") u.getQueryParameters(k).forEach { b.appendQueryParameter(k, it) }
-        return b.appendQueryParameter("status", "sold").build()
-    }
-
     private fun openOutside(u0: Uri) {
-        val u = toSoldSearch(toClosedSearch(u0))
+        // v1.2.10 ヤフーフリマは通常の検索（販売中）を開く。売り切れ（?status=sold）は収集の2回目で Collector が開く
+        val u = toClosedSearch(u0)
         try {
             val i = if (u.scheme == "intent") Intent.parseUri(u.toString(), Intent.URI_INTENT_SCHEME)
             else Intent(Intent.ACTION_VIEW, u)

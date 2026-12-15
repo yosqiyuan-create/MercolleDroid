@@ -37,6 +37,9 @@ object CollectState {
         private set
     /** エラーで止まった時の全文（画面のエラー欄に出す） */
     @Volatile var errorText: String? = null
+    /** v1.2.10 今集めている回（販売中／売り切れ。1回だけの時は空） */
+    @Volatile var stage = ""
+
     /** 結果画面を「閉じる」で閉じたか・ログを「隠す」で隠したか（開き直しても覚えておく） */
     @Volatile var resultClosed = false
         private set
@@ -190,10 +193,21 @@ object CollectState {
 
     /** 新規12件(通常8 売切3 オク1) 重複3件 除外2件 3分12秒 45.0件/分 */
     fun summary(): String {
-        val (normal, sold, auc) = synchronized(this) {
-            Triple(items.count { it.mark.isEmpty() }, items.count { "売り切れ" in it.mark || "落札" in it.mark }, items.count { "オークション" in it.mark })
+        val parts = synchronized(this) {
+            val onSale = items.count { it.mark.startsWith("販売中") }
+            val sold = items.count { "売り切れ" in it.mark }
+            val raku = items.count { "落札" in it.mark }
+            val other = items.count { it.mark.isEmpty() }
+            val auc = items.count { "オークション" in it.mark }
+            listOfNotNull(
+                if (onSale > 0 || sold > 0) "販売中${onSale}件" else null,
+                if (onSale > 0 || sold > 0) "売り切れ${sold}件" else null,
+                if (raku > 0) "落札${raku}件" else null,
+                if (other > 0) "印なし${other}件" else null,
+                if (auc > 0) "うちオークション${auc}件" else null,
+            ).joinToString(" ")
         }
-        return "新規${count()}件(通常$normal 売切$sold オク$auc) 重複${dup}件 除外${excluded}件 ${CaptureState.duration(elapsedMs())} ${"%.1f".format(perMinute())}件/分"
+        return "新規${count()}件($parts) 重複${dup}件 除外${excluded}件 ${CaptureState.duration(elapsedMs())} ${"%.1f".format(perMinute())}件/分"
     }
 
     private fun markLabel(m: String) = m.ifEmpty { "通常" }

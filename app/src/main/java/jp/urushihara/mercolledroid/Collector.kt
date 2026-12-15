@@ -34,26 +34,189 @@ object Collector {
 
     private val NEXT_EXACT = Regex("^(次へ|次へ\\s?[>＞›»]|次のページ|次のページへ|次の[0-9]+件|次\\s?[>＞›»]|[>＞›»]|next|Next|NEXT)$")
 
+    /** v1.2.10 1つの検索ワードを 販売中 → 売り切れ の2回に分けて集める。ONE＝1回だけ（ヤフオク落札相場・その他） */
+    enum class Stage(val label: String) { ON_SALE("販売中"), SOLD("売り切れ"), ONE("") }
+
+    /** 1回の収集（販売中＋売り切れ）で共通の物 */
+    private class Ctx(val site: Site, val closed: Boolean, val word: String, val url: String?) {
+        val seen = HashSet<String>()
+        val excludedKeys = HashSet<String>()
+        val notes = HashSet<String>()
+    }
+
+    @Volatile private var ctx: Ctx? = null
+    /** 販売中を集め終わり、売り切れへの切り替え（手で）を待っている */
+    @Volatile var waitingSold = false
+        private set
+
+    private const val SWITCH_WAIT_MS = 4000L
+
     fun start(svc: ScrollService) {
         if (running || CaptureState.isActive) return
+        val c0 = ctx
+        if (waitingSold && c0 != null) { resumeSold(svc, c0); return }
         running = true
         stopReq = false
         val url = FleaTarget.url(svc)
         val site = Site.of(url, svc.frontPackage())
         val closed = url?.contains("closedsearch") == true
-        soldOnly = site == Site.YFLEA && url?.contains("status=sold") == true
         val word = FleaTarget.keywords(svc).joinToString(" ")
+        val stage = if (site == Site.MERCARI || site == Site.RAKUMA || site == Site.YFLEA) Stage.ON_SALE else Stage.ONE
         // 収集中は「戻る」「収集開始」を出さない（撮影と同じく、終わったらこのアプリへ戻る）
         FleaTarget.endViewing(svc)
         CollectState.begin(site.label, word)
         exTotal.clear()
+        val c = Ctx(site, closed, word, url)
+        ctx = c
         // v1.2.1 ログの先頭は前に出ているアプリ（Chrome で開けているか一目で分かるように）
         val front = svc.frontPackage()
         CollectState.log("アプリ ${front ?: "不明"} ${svc.appLabel(front)}")
-        CollectState.log("開始 ${site.label} $word${if (closed) " 落札相場" else ""}${if (soldOnly) " 売れた商品だけ" else ""}")
+        CollectState.log("開始 ${site.label} $word${if (closed) " 落札相場" else ""}")
         url?.let { CollectState.log("URL $it") }
         svc.showCollectOverlay { stopReq = true }
-        Thread({ run(svc, site, closed) }, "collector").start()
+        Thread({ session(svc, c, stage) }, "collector").start()
+    }
+
+    /** 手で売り切れに切り替えた後の「収集開始」 */
+    private fun resumeSold(svc: ScrollService, c: Ctx) {
+        waitingSold = false
+        running = true
+        stopReq = false
+        svc.removeWaitOverlay()
+        val front = svc.frontPackage()
+        CollectState.log("切り替え 手で売り切れに切り替えた")
+        CollectState.log("アプリ ${front ?: "不明"} ${svc.appLabel(front)}")
+        svc.showCollectOverlay { stopReq = true }
+        Thread({ session(svc, c, Stage.SOLD) }, "collector").start()
+    }
+
+    /** 手での切り替えを待たずに終える（販売中だけ） */
+    private fun finishWithoutSold(svc: ScrollService) {
+        if (!waitingSold) return
+        waitingSold = false
+        svc.removeWaitOverlay()
+        Thread({
+            CollectState.log("切り替え 売り切れを集めずに終えた")
+            finishUp(svc, "販売中だけで終えた（売り切れは集めていない）")
+            svc.bringAppToFront()
+        }, "collector-end").start()
+    }
+
+    /**
+     * [first] から集める。販売中が終わったら売り切れに切り替えて続ける：
+     * ヤフーフリマ＝?status=sold の URL を Chrome で開く。メルカリ・ラクマ＝アプリの「絞り込み」→「売り切れ」→適用を自動で押す。
+     * 押せなければ浮動の案内を出して待つ（黙って販売中だけで終わらない）
+     */
+    private fun session(svc: ScrollService, c: Ctx, first: Stage) {
+        var reason = ""
+        var waiting = false
+        try {
+            reason = runPhase(svc, c, first)
+            if (first == Stage.ON_SALE && !reason.startsWith("エラー")) {
+                stopReq = false
+                CollectState.log("切り替え 売り切れへ")
+                val ok = if (c.site == Site.YFLEA) openSoldUrl(svc, c) else autoSwitchSold(svc, c)
+                if (ok) reason = runPhase(svc, c, Stage.SOLD)
+                else {
+                    waiting = true
+                    waitingSold = true
+                    CollectState.log("切り替え待ち 売り切れに切り替えて収集開始を押す")
+                    svc.removeOverlay()
+                    svc.showWaitOverlay(
+                        "売り切れに切り替えて\n収集開始を押してください",
+                        { start(svc) },
+                        { finishWithoutSold(svc) }
+                    )
+                }
+            }
+        } catch (t: Throwable) {
+            val text = try { App.fullText(t, "収集中にエラーが起きました") } catch (_: Throwable) { t.toString() }
+            reason = "エラー: ${t.javaClass.simpleName}: ${t.message ?: ""}"
+            try { CollectState.errorText = text; CollectState.log("エラー\n$text") } catch (_: Throwable) {}
+        } finally {
+            running = false
+            if (!waiting) {
+                // ここで何が起きても、結果画面とログを出してこのアプリへ戻る（v1.2.2）
+                finishUp(svc, reasonLabel(reason))
+                try { svc.removeOverlay() } catch (_: Throwable) {}
+                svc.bringAppToFront()
+            }
+        }
+    }
+
+    /** ヤフーフリマ：売れた商品だけの検索（?status=sold）を Chrome で開く */
+    private fun openSoldUrl(svc: ScrollService, c: Ctx): Boolean {
+        val u = FleaTarget.soldUrl(c.url ?: return false) ?: return false
+        return try {
+            val i = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(u))
+                .addCategory(android.content.Intent.CATEGORY_BROWSABLE)
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                .putExtra(android.provider.Browser.EXTRA_APPLICATION_ID, svc.packageName)
+            if (FleaTarget.hasChrome(svc)) i.setPackage(FleaTarget.CHROME)
+            svc.startActivity(i)
+            CollectState.log("URL $u")
+            sleepUnlessStopped(SWITCH_WAIT_MS)
+            val front = svc.frontPackage()
+            CollectState.log("アプリ ${front ?: "不明"} ${svc.appLabel(front)}")
+            true
+        } catch (t: Throwable) {
+            CollectState.log("切り替え 売り切れの URL を開けず ${t.javaClass.simpleName}: ${t.message ?: ""}")
+            false
+        }
+    }
+
+    private val FILTER_RX = Regex("^(絞り込み|絞込み|絞り込む|絞込|フィルター|フィルタ|条件を指定|詳細検索|絞り込み条件)$")
+    private val STATUS_RX = Regex("^(販売状況|販売状態|商品の販売状況|ステータス)")
+    private val SOLD_OPT_RX = Regex("^(売り切れ|売り切れのみ|売り切れ商品|売切れ|売切|SOLD OUT|SOLD|販売済み|売り切れを表示)$")
+    private val APPLY_RX = Regex("^(検索する|この条件で検索(する)?|適用(する)?|完了|決定|OK|結果を見る|表示する|絞り込む|.*件を表示(する)?|.*件の商品を見る)$")
+
+    /** 商品カード（値段の入った押せる部品）の中の文字か */
+    private fun pricedCards(nodes: List<RNode>): Set<Int> {
+        val pr = Regex("[¥￥][0-9]|[0-9][0-9,]*\\s?円|[0-9]{1,3}(,[0-9]{3})+")
+        return nodes.filter { it.card != 0 && pr.containsMatchIn(it.text) }.map { it.card }.toSet()
+    }
+
+    private fun pick(nodes: List<RNode>, rx: Regex): RNode? {
+        val cards = pricedCards(nodes)
+        return nodes.filter { it.card !in cards && it.text.length <= 20 && rx.matches(CollectParser.clean(it.text)) }
+            .sortedByDescending { it.visible }.firstOrNull()
+    }
+
+    /** メルカリ・ラクマのアプリ：「絞り込み」→（販売状況）→「売り切れ」→適用 を自動で押す。売り切れの画面になったら true */
+    private fun autoSwitchSold(svc: ScrollService, c: Ctx): Boolean {
+        CollectState.log("切り替え 自動で絞り込みを試す")
+        var filter = false
+        var status = false
+        var sold = false
+        for (step in 0 until 8) {
+            if (stopReq) return false
+            val nodes = svc.readNodes(READ_MAX_NODES).nodes
+            val target: RNode?
+            val what: String
+            when {
+                !filter -> { target = pick(nodes, FILTER_RX); what = "絞り込み"; if (target != null) filter = true }
+                !sold -> {
+                    val so = pick(nodes, SOLD_OPT_RX)
+                    if (so != null) { target = so; what = "売り切れ"; sold = true }
+                    else if (!status) { target = pick(nodes, STATUS_RX); what = "販売状況"; if (target != null) status = true }
+                    else { target = null; what = "売り切れ" }
+                }
+                else -> { target = pick(nodes, APPLY_RX); what = "適用" }
+            }
+            if (target == null) { CollectState.log("切り替え「$what」が見つからず"); return false }
+            val ok = svc.clickNode(target)
+            CollectState.log("切り替え 押した「${target.text}」${if (ok) "" else "(押せず)"}")
+            if (!ok) return false
+            sleepUnlessStopped(if (what == "適用") 3500 else 1500)
+            if (what == "適用") break
+        }
+        if (!sold) return false
+        // 売り切れの画面になったか確かめる（売り切れ表示が商品の半分以上）
+        val rr = svc.readNodes(READ_MAX_NODES)
+        val pr = CollectParser.parse(rr.nodes, c.site, c.closed)
+        val okScreen = pr.items.isNotEmpty() && pr.soldShown * 2 >= pr.items.size
+        CollectState.log("切り替え 確かめ 取出${pr.items.size} 売り切れ表示${pr.soldShown} ${if (okScreen) "売り切れの画面" else "売り切れの画面ではない"}")
+        return okScreen
     }
 
     fun stop() { stopReq = true }
@@ -92,16 +255,20 @@ object Collector {
     private fun unseen(rr: ScrollService.ReadResult, site: Site, closed: Boolean, seen: Set<String>): Int =
         CollectParser.parse(rr.nodes, site, closed).items.map { it.key }.distinct().count { it !in seen }
 
-    /** v1.2.9 売れた商品だけの検索（ヤフーフリマ ?status=sold）なら、取れた商品は全部「売り切れ」 */
-    @Volatile private var soldOnly = false
-
-    private fun run(svc: ScrollService, site: Site, closed: Boolean) {
+    /** 1回分（販売中・売り切れ・1回だけ）を集める。止まった理由を返す */
+    private fun runPhase(svc: ScrollService, c: Ctx, stage: Stage): String {
+        val site = c.site
+        val closed = c.closed
+        val seen = c.seen
+        val excludedKeys = c.excludedKeys
+        val notes = c.notes
         var reason = ""
-        try {
+        val n0 = CollectState.count()
+        val p0 = System.currentTimeMillis()
+        CollectState.stage = stage.label
+        if (stage != Stage.ONE) CollectState.log("収集 ${stage.label} 開始")
+        run {
             Thread.sleep(700)  // 浮動ボタンが出るのを待つ
-            val seen = HashSet<String>()
-            val excludedKeys = HashSet<String>()
-            val notes = HashSet<String>()
             var prev = HashMap<String, Int>()
             var noNew = 0
             var page = 1
@@ -126,7 +293,7 @@ object Collector {
                     if (extra <= 0) continue
                     if (seen.add(k)) {
                         val it = list.first()
-                        CollectState.add(it.name, it.price, if (soldOnly && "売り切れ" !in it.mark) listOf("売り切れ", it.mark).filter { m -> m.isNotEmpty() }.joinToString("・") else it.mark, it.site)
+                        CollectState.add(it.name, it.price, markFor(stage, it.mark), it.site)
                         nNew++
                         nDup += extra - 1
                     } else {
@@ -148,17 +315,19 @@ object Collector {
                 CollectState.dup += nDup
                 CollectState.excluded = excludedKeys.size
                 pr.notes.forEach { if (notes.add(it)) CollectState.log("件数 $it") }
-                val sold = if (soldOnly) pr.items.size else pr.items.count { "売り切れ" in it.mark || "落札" in it.mark }
-                val auc = pr.items.count { "オークション" in it.mark }
-                val normal = if (soldOnly) 0 else pr.items.size - pr.items.count { it.mark.isNotEmpty() }
+                val marks = pr.items.map { markFor(stage, it.mark) }
+                val sold = marks.count { "売り切れ" in it || "落札" in it }
+                val auc = marks.count { "オークション" in it }
+                val normal = marks.count { it.startsWith("販売中") || it.isEmpty() }
                 CollectState.log(
-                    "読み$round 文字${rr.nodes.size} 見える${visibleCount(rr)} カード${pr.cards} 取出${pr.items.size}" +
-                        "(通常$normal 売切$sold オク$auc) 未取出${pr.missed.size} 新規$nNew 重複$nDup 除外$nEx 計${CollectState.count()}"
+                    "読み$round${if (stage != Stage.ONE) "(${stage.label})" else ""} 文字${rr.nodes.size} 見える${visibleCount(rr)} カード${pr.cards} 取出${pr.items.size}" +
+                        "(販売中$normal 売切$sold オク$auc) 未取出${pr.missed.size} 新規$nNew 重複$nDup 除外$nEx 計${CollectState.count()}"
                 )
                 pr.missed.take(3).forEach { CollectState.log("未取出 ${it.take(160)}") }
                 // v1.2.6 取れなかった1つ目は、後ろの方の文字を文字コードでも出す（目に見えない文字や変わった ￥ を確かめる用）
                 pr.missed.firstOrNull()?.let { m -> CollectState.log("未取出の文字コード " + m.takeLast(14).map { "%04X".format(it.code) }.joinToString(" ")) }
                 // 最初の読みでは、商品カードの文字の例を5つまで出す（画面の文字の形・売り切れの表し方を確かめる用）
+                if (round == 1 && stage == Stage.SOLD && pr.soldShown == 0) CollectState.log("売り切れ表示なし 売り切れの画面になっていない恐れ")
                 if (round == 1) pr.samples.forEach { CollectState.log("カード例 ${it.take(200)}") }
                 // v1.2.8 ヤフーフリマ Web：売れた商品が出る画面かどうかを最初の読みで確かめてログに出す
                 if (round == 1 && site == Site.YFLEA) {
@@ -167,7 +336,7 @@ object Collector {
                         if (st.isEmpty()) "販売状況の表示 見つからず"
                         else "販売状況の表示 " + st.joinToString(" | ") { "「$it」" }
                     )
-                    if (pr.soldShown == 0 && !soldOnly) CollectState.log("売り切れ表示なし この画面では売れた商品が出ていない")
+                    if (pr.soldShown == 0 && stage != Stage.SOLD) CollectState.log("売り切れ表示なし この画面では売れた商品が出ていない")
                 }
                 // v1.2.5 1件も取れなかった時は画面の文字数を出す（アプリの画面の形が違う時に「戻る」長押しで確かめる目安）
                 if (pr.items.isEmpty()) CollectState.log("取れず 文字${rr.nodes.size} 見える${visibleCount(rr)} カード${pr.cards} 窓${rr.windows.size}")
@@ -239,16 +408,20 @@ object Collector {
                 reason = if (stuck) "スクロール不可" else "最後(新規なし${NO_NEW_LIMIT}回)"
                 break
             }
-        } catch (t: Throwable) {
-            val text = try { App.fullText(t, "収集中にエラーが起きました") } catch (_: Throwable) { t.toString() }
-            reason = "エラー: ${t.javaClass.simpleName}: ${t.message ?: ""}"
-            try { CollectState.errorText = text; CollectState.log("エラー\n$text") } catch (_: Throwable) {}
-        } finally {
-            // ここで何が起きても、結果画面とログを出してこのアプリへ戻る（v1.2.2）
-            finishUp(svc, reasonLabel(reason))
-            running = false
-            try { svc.removeOverlay() } catch (_: Throwable) {}
-            svc.bringAppToFront()
+        }
+        val n = CollectState.count() - n0
+        val ms = System.currentTimeMillis() - p0
+        CollectState.log("${if (stage != Stage.ONE) stage.label + " " else ""}${n}件 ${CaptureState.duration(ms)} ${"%.1f".format(if (ms > 0) n * 60000.0 / ms else 0.0)}件/分 止まった理由 ${reasonLabel(reason)}")
+        return reason
+    }
+
+    /** 収集の段階で印を付ける：販売中の回は売り切れ表示の無い物を「販売中」、売り切れの回は全部「売り切れ」 */
+    private fun markFor(stage: Stage, base: String): String {
+        val auc = "オークション" in base
+        return when (stage) {
+            Stage.SOLD -> if (auc) "売り切れ・オークション" else "売り切れ"
+            Stage.ON_SALE -> if ("売り切れ" in base) base else if (auc) "販売中・オークション" else "販売中"
+            Stage.ONE -> base
         }
     }
 

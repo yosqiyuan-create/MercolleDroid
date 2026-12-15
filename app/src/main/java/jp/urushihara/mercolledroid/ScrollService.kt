@@ -17,6 +17,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.widget.LinearLayout
@@ -276,6 +277,67 @@ class ScrollService : AccessibilityService() {
     private var overlayCount = 0
     /** 収集中の浮動ボタンの文字（v1.2.0「12件 0:52」）。null＝撮影の「13枚 0:52」 */
     private var overlayLabel: (() -> String)? = null
+
+    // ---------- v1.2.10 売り切れへの切り替え待ちの浮動の案内（「収集開始」「ここで終える」） ----------
+    private var waitOverlay: View? = null
+
+    fun showWaitOverlay(message: String, onStart: () -> Unit, onFinish: () -> Unit) {
+        main.post {
+            removeWaitOverlayNow()
+            val dp = { v: Float -> TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics).toInt() }
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(14f), dp(10f), dp(14f), dp(12f))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(18f).toFloat()
+                    setColor(Color.argb(240, 38, 50, 56))
+                }
+                elevation = dp(6f).toFloat()
+            }
+            box.addView(TextView(this).apply {
+                text = message
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                gravity = Gravity.CENTER
+            })
+            fun button(label: String, color: Int, action: () -> Unit) = TextView(this).apply {
+                text = label
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
+                paint.isFakeBoldText = true
+                gravity = Gravity.CENTER
+                setPadding(dp(16f), dp(10f), dp(16f), dp(10f))
+                background = GradientDrawable().apply { cornerRadius = dp(14f).toFloat(); setColor(color) }
+                setOnClickListener { action() }
+            }
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+            row.addView(button("収集開始", Color.rgb(46, 125, 50), onStart))
+            row.addView(View(this), LinearLayout.LayoutParams(dp(10f), 1))
+            row.addView(button("ここで終える", Color.rgb(97, 97, 97), onFinish))
+            box.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8f) })
+            val lp = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply { gravity = Gravity.END or Gravity.BOTTOM; x = dp(8f); y = dp(80f) }
+            try {
+                (getSystemService(Context.WINDOW_SERVICE) as WindowManager).addView(box, lp)
+                waitOverlay = box
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    fun removeWaitOverlay() { main.post { removeWaitOverlayNow() } }
+
+    private fun removeWaitOverlayNow() {
+        val v = waitOverlay ?: return
+        try { (getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeView(v) } catch (_: Throwable) {}
+        waitOverlay = null
+    }
 
     /** v1.2.0 収集中の浮動ボタン（「◯件 m:ss」と「止める」） */
     fun showCollectOverlay(stop: () -> Unit) {

@@ -149,6 +149,19 @@ object FleaTarget {
             .also { i -> openerFor(c, Uri.parse(url))?.let { i.setPackage(it) } }
     }
 
+    /** v1.2.10 ヤフーフリマの売れた商品だけの検索 URL（後ろに ?status=sold）。ヤフーフリマの検索でなければ null */
+    fun soldUrl(url: String): String? = try {
+        val u = Uri.parse(url)
+        if (u.host != "paypayfleamarket.yahoo.co.jp" || !(u.path ?: "").startsWith("/search")) null
+        else {
+            val b = u.buildUpon().clearQuery()
+            for (k in u.queryParameterNames) if (k != "status") u.getQueryParameters(k).forEach { b.appendQueryParameter(k, it) }
+            b.appendQueryParameter("status", "sold").build().toString()
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
     /** v1.2.5 メルカリのアプリ（入っていればメルカリの検索はアプリで開く） */
     const val MERCARI_APP = "com.kouzoh.mercari"
 
