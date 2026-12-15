@@ -158,14 +158,47 @@ object FleaTarget {
         false
     }
 
+    /** v1.2.7 アプリで開くフリマ（URL の場所 → よく知られたアプリ名）。ヤフオクは落札相場を Chrome で開くので入れない */
+    private val APP_SITES = listOf(
+        listOf("mercari.com") to MERCARI_APP,
+        listOf("paypayfleamarket.yahoo.co.jp") to "jp.co.yahoo.android.paypayfleamarket",
+        listOf("fril.jp", "rakuma.rakuten.co.jp", "item.fril.jp") to "jp.co.fablic.fril",
+    )
+
+    private fun hostIn(host: String, list: List<String>) = list.any { host == it || host.endsWith(".$it") }
+
+    /** この URL を受けられる、ブラウザではないアプリ（端末に入っている物を調べる） */
+    private fun appHandlers(c: Context, u: Uri): List<String> = try {
+        val pm = c.packageManager
+        val flags = if (android.os.Build.VERSION.SDK_INT >= 23) android.content.pm.PackageManager.MATCH_ALL else 0
+        val view = { x: Uri -> Intent(Intent.ACTION_VIEW, x).addCategory(Intent.CATEGORY_BROWSABLE) }
+        @Suppress("DEPRECATION")
+        val browsers = pm.queryIntentActivities(view(Uri.parse("https://example.com/")), flags).map { it.activityInfo.packageName }.toSet()
+        @Suppress("DEPRECATION")
+        pm.queryIntentActivities(view(u), flags).map { it.activityInfo.packageName }
+            .filter { it !in browsers && it != c.packageName }.distinct()
+    } catch (_: Throwable) {
+        emptyList()
+    }
+
     /**
-     * 「開く」で開く先のアプリ（v1.2.5）：メルカリの URL はメルカリのアプリ（入っていなければ Chrome）、
-     * それ以外の http/https は Chrome（v1.2.1）。Chrome も無ければ null（端末の既定）
+     * 「開く」で開く先のアプリ：
+     *  - メルカリ（v1.2.5）・ヤフーフリマ・ラクマ（v1.2.7）はそのフリマのアプリで検索画面を開く。
+     *    アプリ名は決め打ちせず、端末の中でその URL を受けられるブラウザ以外のアプリを探す（よく知られた名前を先に）。無ければ Chrome
+     *  - それ以外（ヤフオク等）の http/https は Chrome（v1.2.1）。Chrome も無ければ null（端末の既定）
      */
     fun openerFor(c: Context, u: Uri): String? {
         if (u.scheme != "https" && u.scheme != "http") return null
         val host = u.host ?: ""
-        if ((host == "mercari.com" || host.endsWith(".mercari.com")) && installed(c, MERCARI_APP)) return MERCARI_APP
+        val site = APP_SITES.firstOrNull { hostIn(host, it.first) }
+        if (site != null) {
+            val handlers = appHandlers(c, u)
+            when {
+                site.second in handlers -> return site.second
+                handlers.isNotEmpty() -> return handlers.first()
+                installed(c, site.second) -> return site.second
+            }
+        }
         return if (hasChrome(c)) CHROME else null
     }
 

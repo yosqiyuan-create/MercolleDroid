@@ -16,6 +16,8 @@
     <queries>
         <package android:name="com.android.chrome" />
         <package android:name="com.kouzoh.mercari" />
+        <package android:name="jp.co.yahoo.android.paypayfleamarket" />
+        <package android:name="jp.co.fablic.fril" />
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
