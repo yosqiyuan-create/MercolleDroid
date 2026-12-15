@@ -199,7 +199,7 @@ object Collector {
                     CollectState.log("切り替え待ち 売り切れに切り替えて収集開始を押す")
                     svc.removeOverlay()
                     svc.showWaitOverlay(
-                        "売り切れに切り替えて\n収集開始を押してください",
+                        "売り切れに切り替えてから、\n収集開始を押してください",
                         { start(svc) },
                         { finishWithoutSold(svc) }
                     )
@@ -241,58 +241,128 @@ object Collector {
         }
     }
 
-    private val FILTER_RX = Regex("^(絞り込み|絞込み|絞り込む|絞込|フィルター|フィルタ|条件を指定|詳細検索|絞り込み条件)$")
-    private val STATUS_RX = Regex("^(販売状況|販売状態|商品の販売状況|ステータス)")
-    private val SOLD_OPT_RX = Regex("^(売り切れ|売り切れのみ|売り切れ商品|売切れ|売切|SOLD OUT|SOLD|販売済み|売り切れを表示)$")
-    private val APPLY_RX = Regex("^(検索する|この条件で検索(する)?|適用(する)?|完了|決定|OK|結果を見る|表示する|絞り込む|.*件を表示(する)?|.*件の商品を見る)$")
+    // v1.2.12 切り替えで押す物の候補（表示文字・説明文・中の文字・id のどれかに含まれる）
+    private val FILTER_RX = Regex("絞り込|絞込|しぼりこ|フィルタ|条件を(指定|変更|設定)|詳細検索|検索条件|filter|refine|narrow|condition|search_?option|detail_?search", RegexOption.IGNORE_CASE)
+    private val STATUS_RX = Regex("販売状況|販売状態|販売ステータス|商品の状況|在庫|ステータス|sales?_?status|item_?status|selling", RegexOption.IGNORE_CASE)
+    private val SOLD_OPT_RX = Regex("売り切れ|売切|SOLD\\s?OUT|SOLD|sold|販売済|売れた|取引(済|中・売り切れ)|終了した", RegexOption.IGNORE_CASE)
+    private val APPLY_RX = Regex("^(検索する|この条件で検索(する)?|この条件で(探す|表示)|適用(する)?|完了|決定|OK|結果を(見る|表示)|表示する|絞り込む|検索|.*件を(表示|見る)(する)?|.*件の商品を見る|apply|done|search)$", RegexOption.IGNORE_CASE)
+    /** 押さない物（商品カード以外で紛らわしい物） */
+    private val NOT_BUTTON = Regex("売り切れ(商品)?を(含|除)|お気に入り|いいね|保存|閉じる|キャンセル|クリア|リセット|戻る", RegexOption.IGNORE_CASE)
 
-    /** 商品カード（値段の入った押せる部品）の中の文字か */
-    private fun pricedCards(nodes: List<RNode>): Set<Int> {
-        val pr = Regex("[¥￥][0-9]|[0-9][0-9,]*\\s?円|[0-9]{1,3}(,[0-9]{3})+")
-        return nodes.filter { it.card != 0 && pr.containsMatchIn(it.text) }.map { it.card }.toSet()
+    /** 商品カード（値段の入った押せる部品）か */
+    private val PRICE_IN = Regex("[¥￥]\\s?[0-9]|[0-9][0-9,]*\\s?円|[0-9]{1,3}(,[0-9]{3})+")
+
+    /** 押せる部品から候補を選ぶ。商品カード（値段入り）は除く。画面の上の物・見えている物を先に */
+    private fun pickClk(list: List<ScrollService.Clk>, rx: Regex, exact: Boolean = false): ScrollService.Clk? =
+        list.filter { c ->
+            !PRICE_IN.containsMatchIn(c.text) && !PRICE_IN.containsMatchIn(c.desc) &&
+                !NOT_BUTTON.containsMatchIn(c.text + " " + c.desc) &&
+                (if (exact) rx.matches(CollectParser.clean(c.text)) || rx.matches(CollectParser.clean(c.desc))
+                else rx.containsMatchIn(CollectParser.clean(c.all))) &&
+                c.right > c.left && c.bottom > c.top
+        }.sortedWith(compareByDescending<ScrollService.Clk> { it.visible }.thenBy { it.top }).firstOrNull()
+
+    /** 見つからなかった時に、画面の上の方（高さの35%まで）の押せる部品を全部ログに出す */
+    private fun logTopClickables(svc: ScrollService, list: List<ScrollService.Clk>, title: String) {
+        val (_, h) = svc.screenSize()
+        val top = list.filter { it.top < h * 0.35 && it.visible }.take(40)
+        CollectState.log("$title 画面の上の押せる部品 ${top.size}個")
+        top.forEach { CollectState.log("押せる部品 ${it.describe()}") }
     }
 
-    private fun pick(nodes: List<RNode>, rx: Regex): RNode? {
-        val cards = pricedCards(nodes)
-        return nodes.filter { it.card !in cards && it.text.length <= 20 && rx.matches(CollectParser.clean(it.text)) }
-            .sortedByDescending { it.visible }.firstOrNull()
+    /** 画面の一番上へ戻る（絞り込みは上の帯にあることが多い。下までスクロールした後は隠れている） */
+    private fun scrollToTop(svc: ScrollService) {
+        repeat(4) {
+            if (stopReq) return
+            svc.swipe(rf(0.30f, 0.50f), rf(0.22f, 0.32f), rf(0.80f, 0.90f), rl(180, 300), false, rf(-0.03f, 0.03f), rf(-0.04f, 0.04f))
+            sleepUnlessStopped(rl(500, 900))
+        }
+        sleepUnlessStopped(rl(800, 1500))
     }
 
-    /** メルカリ・ラクマのアプリ：「絞り込み」→（販売状況）→「売り切れ」→適用 を自動で押す。売り切れの画面になったら true */
+    /**
+     * メルカリ・ラクマのアプリ：「絞り込み」→（販売状況）→「売り切れ」→適用 を自動で押す。売り切れの画面になったら true。
+     * v1.2.12：文字が「絞り込み」でなくても、説明文・中の文字・id から探す。見つからなければ一番上へ戻って探し直し、
+     * それでも無ければ画面の上の押せる部品を全部ログに出す
+     */
     private fun autoSwitchSold(svc: ScrollService, c: Ctx): Boolean {
         CollectState.log("切り替え 自動で絞り込みを試す")
-        var filter = false
-        var status = false
-        var sold = false
-        for (step in 0 until 8) {
-            if (stopReq) return false
-            val nodes = svc.readNodes(READ_MAX_NODES).nodes
-            val target: RNode?
-            val what: String
-            when {
-                !filter -> { target = pick(nodes, FILTER_RX); what = "絞り込み"; if (target != null) filter = true }
-                !sold -> {
-                    val so = pick(nodes, SOLD_OPT_RX)
-                    if (so != null) { target = so; what = "売り切れ"; sold = true }
-                    else if (!status) { target = pick(nodes, STATUS_RX); what = "販売状況"; if (target != null) status = true }
-                    else { target = null; what = "売り切れ" }
-                }
-                else -> { target = pick(nodes, APPLY_RX); what = "適用" }
-            }
-            if (target == null) { CollectState.log("切り替え「$what」が見つからず"); return false }
-            val ok = svc.clickNode(target)
-            CollectState.log("切り替え 押した「${target.text}」${if (ok) "" else "(押せず)"}")
-            if (!ok) return false
-            sleepUnlessStopped(if (what == "適用") 3500 else 1500)
-            if (what == "適用") break
+        // 1. 絞り込み
+        var list = svc.clickables()
+        var filter = pickClk(list, FILTER_RX)
+        if (filter == null) {
+            CollectState.log("切り替え 絞り込みが見えないので一番上へ戻る")
+            scrollToTop(svc)
+            list = svc.clickables()
+            filter = pickClk(list, FILTER_RX)
         }
-        if (!sold) return false
+        if (filter == null) {
+            CollectState.log("切り替え「絞り込み」が見つからず")
+            logTopClickables(svc, list, "切り替え")
+            return false
+        }
+        if (!clickLog(svc, filter, "絞り込み")) return false
+        sleepUnlessStopped(rl(1500, 2500))
+
+        // 2. 売り切れ（無ければ販売状況を開いてから）
+        list = svc.clickables()
+        var sold = pickClk(list, SOLD_OPT_RX)
+        if (sold == null) {
+            val status = pickClk(list, STATUS_RX)
+            if (status != null) {
+                if (!clickLog(svc, status, "販売状況")) return false
+                sleepUnlessStopped(rl(1200, 2000))
+                list = svc.clickables()
+                sold = pickClk(list, SOLD_OPT_RX)
+            }
+        }
+        if (sold == null) {
+            // 絞り込みの画面の中で下にある事もあるので、少し下へ送って探す
+            repeat(3) {
+                if (sold != null || stopReq) return@repeat
+                svc.swipe(rf(0.30f, 0.50f), rf(0.70f, 0.80f), rf(0.35f, 0.45f), rl(400, 700), true)
+                sleepUnlessStopped(rl(700, 1200))
+                list = svc.clickables()
+                sold = pickClk(list, SOLD_OPT_RX)
+                if (sold == null) pickClk(list, STATUS_RX)?.let { st -> clickLog(svc, st, "販売状況"); sleepUnlessStopped(rl(1000, 1600)); list = svc.clickables(); sold = pickClk(list, SOLD_OPT_RX) }
+            }
+        }
+        val soldBtn = sold
+        if (soldBtn == null) {
+            CollectState.log("切り替え「売り切れ」が見つからず")
+            logClickables(list, "切り替え 絞り込みの画面")
+            return false
+        }
+        if (!clickLog(svc, soldBtn, "売り切れ")) return false
+        sleepUnlessStopped(rl(1000, 1800))
+
+        // 3. 適用（無い画面もある＝押した時点で切り替わる）
+        list = svc.clickables()
+        val apply = pickClk(list, APPLY_RX, exact = true)
+        if (apply != null) {
+            clickLog(svc, apply, "適用")
+        } else CollectState.log("切り替え「適用」なし")
+        sleepUnlessStopped(rl(3000, 4500))
+
         // 売り切れの画面になったか確かめる（売り切れ表示が商品の半分以上）
         val rr = svc.readNodes(READ_MAX_NODES)
         val pr = CollectParser.parse(rr.nodes, c.site, c.closed)
         val okScreen = pr.items.isNotEmpty() && pr.soldShown * 2 >= pr.items.size
         CollectState.log("切り替え 確かめ 取出${pr.items.size} 売り切れ表示${pr.soldShown} ${if (okScreen) "売り切れの画面" else "売り切れの画面ではない"}")
+        if (!okScreen) pr.samples.take(3).forEach { CollectState.log("切り替え後のカード例 ${it.take(160)}") }
         return okScreen
+    }
+
+    private fun clickLog(svc: ScrollService, c: ScrollService.Clk, what: String): Boolean {
+        val ok = svc.clickClk(c)
+        CollectState.log("切り替え $what を押した ${c.describe()}${if (ok) "" else " (押せず)"}")
+        return ok
+    }
+
+    private fun logClickables(list: List<ScrollService.Clk>, title: String) {
+        val v = list.filter { it.visible }.take(40)
+        CollectState.log("$title 押せる部品 ${v.size}個")
+        v.forEach { CollectState.log("押せる部品 ${it.describe()}") }
     }
 
     fun stop() { stopReq = true }

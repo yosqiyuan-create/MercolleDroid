@@ -156,6 +156,82 @@ class ScrollService : AccessibilityService() {
         }
     }
 
+    /** v1.2.12 押せる部品（文字が無くても、説明文・id・位置で探せるように） */
+    class Clk(
+        val text: String, val desc: String, val id: String, val cls: String,
+        val left: Int, val top: Int, val right: Int, val bottom: Int,
+        val visible: Boolean, val ref: android.view.accessibility.AccessibilityNodeInfo,
+    ) {
+        /** 探す時に見る文字（表示文字・説明文・中の文字・id をまとめた物） */
+        val all: String get() = listOf(text, desc, id).filter { it.isNotEmpty() }.joinToString(" ")
+        fun describe(): String = "「${text.take(30)}」 説明「${desc.take(30)}」 id=$id $cls $left,$top-$right,$bottom${if (visible) "" else " 見えない"}"
+    }
+
+    /** 他のアプリの画面の押せる部品を全部集める（中の文字は子孫の最初の3つまでつなぐ） */
+    fun clickables(): List<Clk> {
+        val out = ArrayList<Clk>()
+        try {
+            freshen()
+            val roots = ArrayList<android.view.accessibility.AccessibilityNodeInfo>()
+            for (w in windows) {
+                if (w.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
+                val root = w.root ?: continue
+                if (root.packageName?.toString() == packageName) continue
+                roots += root
+            }
+            if (roots.isEmpty()) rootInActiveWindow?.let { if (it.packageName?.toString() != packageName) roots += it }
+            val r = android.graphics.Rect()
+            val stack = ArrayDeque<android.view.accessibility.AccessibilityNodeInfo>()
+            roots.forEach { stack.addLast(it) }
+            var seen = 0
+            while (stack.isNotEmpty() && seen < 20000) {
+                val n = stack.removeLast()
+                seen++
+                val canClick = n.isClickable || n.actionList.any { it.id == android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK }
+                if (canClick) {
+                    n.getBoundsInScreen(r)
+                    val inner = ArrayList<String>()
+                    val q = ArrayDeque<android.view.accessibility.AccessibilityNodeInfo>()
+                    for (k in 0 until n.childCount) n.getChild(k)?.let { q.addLast(it) }
+                    var looked = 0
+                    while (q.isNotEmpty() && inner.size < 3 && looked < 40) {
+                        val c = q.removeFirst(); looked++
+                        (c.text ?: c.contentDescription)?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { inner += it }
+                        for (k in 0 until c.childCount) c.getChild(k)?.let { q.addLast(it) }
+                    }
+                    val own = n.text?.toString()?.trim() ?: ""
+                    out += Clk(
+                        if (own.isNotEmpty()) own else inner.joinToString(" "),
+                        n.contentDescription?.toString()?.trim() ?: "",
+                        n.viewIdResourceName?.substringAfter(":id/") ?: "",
+                        n.className?.toString()?.substringAfterLast('.') ?: "",
+                        r.left, r.top, r.right, r.bottom, n.isVisibleToUser, n,
+                    )
+                }
+                for (k in 0 until n.childCount) n.getChild(k)?.let { stack.addLast(it) }
+            }
+        } catch (_: Throwable) {
+        }
+        return out
+    }
+
+    /** v1.2.12 押せる部品を押す（押せなければ位置を指で押す） */
+    fun clickClk(c: Clk): Boolean {
+        try {
+            c.ref.refresh()
+            if (c.ref.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)) return true
+            val r = android.graphics.Rect()
+            c.ref.getBoundsInScreen(r)
+            val (w, h) = screenSize()
+            if (r.width() > 0 && r.height() > 0 && r.centerX() in 1 until w && r.centerY() in 1 until h) {
+                val path = Path().apply { moveTo(r.exactCenterX(), r.exactCenterY()) }
+                return dispatchAndWait(GestureDescription.StrokeDescription(path, 0, 60L + (Math.random() * 80).toLong()))
+            }
+        } catch (_: Throwable) {
+        }
+        return false
+    }
+
     /** v1.2.3 スクロールできる部品の数（大きい順に [scrollForwardAt] で選ぶ） */
     fun scrollablesBySize(): List<android.view.accessibility.AccessibilityNodeInfo> {
         val out = ArrayList<Pair<Long, android.view.accessibility.AccessibilityNodeInfo>>()
@@ -298,19 +374,22 @@ class ScrollService : AccessibilityService() {
                 }
                 elevation = dp(6f).toFloat()
             }
+            // v1.2.12 案内は大きく（画面の幅いっぱい・大きな文字）
             box.addView(TextView(this).apply {
                 text = message
                 setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f)
+                paint.isFakeBoldText = true
                 gravity = Gravity.CENTER
+                setPadding(0, dp(6f), 0, dp(6f))
             })
             fun button(label: String, color: Int, action: () -> Unit) = TextView(this).apply {
                 text = label
                 setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
                 paint.isFakeBoldText = true
                 gravity = Gravity.CENTER
-                setPadding(dp(16f), dp(10f), dp(16f), dp(10f))
+                setPadding(dp(24f), dp(14f), dp(24f), dp(14f))
                 background = GradientDrawable().apply { cornerRadius = dp(14f).toFloat(); setColor(color) }
                 setOnClickListener { action() }
             }
@@ -320,12 +399,12 @@ class ScrollService : AccessibilityService() {
             row.addView(button("ここで終える", Color.rgb(97, 97, 97), onFinish))
             box.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8f) })
             val lp = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
-            ).apply { gravity = Gravity.END or Gravity.BOTTOM; x = dp(8f); y = dp(80f) }
+            ).apply { gravity = Gravity.BOTTOM; y = dp(60f); horizontalMargin = 0.03f }
             try {
                 (getSystemService(Context.WINDOW_SERVICE) as WindowManager).addView(box, lp)
                 waitOverlay = box
