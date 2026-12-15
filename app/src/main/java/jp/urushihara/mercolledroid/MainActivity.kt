@@ -59,6 +59,14 @@ class MainActivity : Activity() {
     private lateinit var dumpBox: LinearLayout
     private lateinit var dumpText: TextView
     private var shownDump: String? = null
+    // v1.2.0 裏の文字で収集した結果とログ
+    private lateinit var collectBox: LinearLayout
+    private lateinit var collectSummary: TextView
+    private lateinit var collectList: TextView
+    private lateinit var collectLog: TextView
+    private lateinit var collectLogScroll: ScrollView
+    private var collectShownVersion = -1
+    private var collectClosed = false
 
     private var pendingStart = false
     private var shownError: String? = null
@@ -112,6 +120,7 @@ class MainActivity : Activity() {
         ScrollService.screenDump?.let { shownDump = it; ScrollService.screenDump = null }
         web.onResume()
         CaptureState.addListener(listener)
+        CollectState.addListener(listener)
         render()
         maybeImport()
     }
@@ -131,6 +140,7 @@ class MainActivity : Activity() {
     override fun onPause() {
         if (current === this) current = null
         CaptureState.removeListener(listener)
+        CollectState.removeListener(listener)
         web.onPause()
         super.onPause()
     }
@@ -315,6 +325,53 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (resources.displayMetrics.heightPixels * 0.55f).toInt()))
         root.addView(dumpBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
+        // v1.2.0 収集の結果（件数・時間、商品一覧、全コピー）とログ（全文、全コピー）
+        collectBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
+            background = GradientDrawable().apply {
+                setColor(Color.rgb(241, 248, 233))
+                setStroke(dp(1f), Color.rgb(165, 214, 167))
+            }
+        }
+        val colHead = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        collectSummary = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.rgb(27, 94, 32))
+            setTextIsSelectable(true)
+        }
+        colHead.addView(collectSummary, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        colHead.addView(smallButton("全コピー").apply { setOnClickListener { copyText(CollectState.tsv(), "MercolleDroid collect") } })
+        colHead.addView(smallButton("閉じる").apply { setOnClickListener { collectClosed = true; render() } })
+        collectBox.addView(colHead)
+        collectList = TextView(this).apply {
+            setTextIsSelectable(true)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(Color.rgb(33, 33, 33))
+        }
+        collectBox.addView(ScrollView(this).apply { addView(collectList) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (resources.displayMetrics.heightPixels * 0.3f).toInt()))
+        val logHead = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        logHead.addView(TextView(this).apply {
+            text = "ログ"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.rgb(55, 71, 79))
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        logHead.addView(smallButton("全コピー").apply { setOnClickListener { copyText(CollectState.logText(), "MercolleDroid collect log") } })
+        collectBox.addView(logHead)
+        collectLog = TextView(this).apply {
+            setTextIsSelectable(true)
+            typeface = Typeface.MONOSPACE
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextColor(Color.rgb(33, 33, 33))
+        }
+        collectLogScroll = ScrollView(this).apply { addView(collectLog) }
+        collectBox.addView(collectLogScroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (resources.displayMetrics.heightPixels * 0.18f).toInt()))
+        root.addView(collectBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
         // メルコレ
         web = WebView(this)
         root.addView(web, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -364,9 +421,38 @@ class MainActivity : Activity() {
         errorBox.visibility = if (err == null) View.GONE else View.VISIBLE
         errorText.text = err ?: ""
 
+        renderCollect()
+
         val dump = shownDump
         dumpBox.visibility = if (dump == null) View.GONE else View.VISIBLE
         if (dumpText.text.toString() != (dump ?: "")) dumpText.text = dump ?: ""
+    }
+
+    private fun renderCollect() {
+        val cs = CollectState
+        if (cs.phase == CollectState.Phase.RUNNING) collectClosed = false
+        val show = cs.phase != CollectState.Phase.IDLE && !collectClosed
+        collectBox.visibility = if (show) View.VISIBLE else View.GONE
+        startBtn.isEnabled = !Collector.running
+        if (!show || cs.version == collectShownVersion) return
+        collectShownVersion = cs.version
+        val head = if (cs.phase == CollectState.Phase.RUNNING) "収集中 " else ""
+        collectSummary.text = "$head${cs.site} ${cs.word}  ${cs.summary()}"
+        collectList.text = cs.listText()
+        collectLog.text = cs.logText()
+        // ログは一番下（最新の行）まで送る
+        collectLogScroll.post { collectLogScroll.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun copyText(text: String, label: String) {
+        if (text.isEmpty()) return
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        try {
+            cm.setPrimaryClip(ClipData.newPlainText(label, text))
+            Toast.makeText(this, "コピーしました", Toast.LENGTH_SHORT).show()
+        } catch (t: Throwable) {
+            showError(t, "コピーできませんでした（${text.length}文字）")
+        }
     }
 
     private fun copyDump() {
@@ -566,7 +652,20 @@ class MainActivity : Activity() {
     private fun isMercolle(u: Uri): Boolean =
         u.scheme == "https" && u.host == MERCOLLE_HOST && (u.path ?: "").startsWith(MERCOLLE_PATH)
 
-    private fun openOutside(u: Uri) {
+    /**
+     * v1.2.0 ヤフオクは相場に使える落札相場を開く。メルコレの「開く」は通常検索（/search/search?p=…）なので、
+     * ここで落札相場（/closedsearch/closedsearch?p=…）に置き換える。
+     */
+    private fun toClosedSearch(u: Uri): Uri {
+        if (u.host != "auctions.yahoo.co.jp" && u.host != "page.auctions.yahoo.co.jp") return u
+        if ((u.path ?: "").startsWith("/closedsearch")) return u
+        if (!(u.path ?: "").startsWith("/search")) return u
+        val p = u.getQueryParameter("p") ?: return u
+        return Uri.parse("https://auctions.yahoo.co.jp/closedsearch/closedsearch").buildUpon().appendQueryParameter("p", p).build()
+    }
+
+    private fun openOutside(u0: Uri) {
+        val u = toClosedSearch(u0)
         try {
             val i = if (u.scheme == "intent") Intent.parseUri(u.toString(), Intent.URI_INTENT_SCHEME)
             else Intent(Intent.ACTION_VIEW, u)
@@ -691,7 +790,7 @@ class MainActivity : Activity() {
     // ---------- 撮影開始 ----------
     private fun onStartPressed() {
         try {
-            if (CaptureState.isActive) return
+            if (CaptureState.isActive || Collector.running) return
             if (!ScrollService.isEnabled(this) || ScrollService.instance == null) {
                 openA11ySettings()
                 return

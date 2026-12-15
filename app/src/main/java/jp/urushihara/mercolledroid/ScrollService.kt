@@ -192,6 +192,18 @@ class ScrollService : AccessibilityService() {
     }
 
     private var overlayCount = 0
+    /** 収集中の浮動ボタンの文字（v1.2.0「12件 0:52」）。null＝撮影の「13枚 0:52」 */
+    private var overlayLabel: (() -> String)? = null
+
+    /** v1.2.0 収集中の浮動ボタン（「◯件 m:ss」と「止める」） */
+    fun showCollectOverlay(stop: () -> Unit) {
+        main.post { overlayLabel = { "${CollectState.count()}件 ${CaptureState.clock(CollectState.elapsedMs())}" } }
+        showOverlay(stop)
+    }
+
+    fun setCollectCount(@Suppress("UNUSED_PARAMETER") n: Int) {
+        main.post { showOverlayText() }
+    }
 
     /** 浮動ボタンの「13枚 0:52」（v1.1.6：枚数と経過時間。1秒ごとに時間を進める） */
     fun setOverlayCount(n: Int) {
@@ -199,6 +211,7 @@ class ScrollService : AccessibilityService() {
     }
 
     private fun showOverlayText() {
+        overlayLabel?.let { countView?.text = it(); return }
         val ms = CaptureState.elapsedMs()
         countView?.text = if (ms > 0) "${overlayCount}枚 ${CaptureState.clock(ms)}" else "${overlayCount}枚"
     }
@@ -236,6 +249,7 @@ class ScrollService : AccessibilityService() {
         overlay = null
         countView = null
         onStop = null
+        overlayLabel = null
         updateBackButton()
     }
 
@@ -319,12 +333,17 @@ class ScrollService : AccessibilityService() {
     }
 
     private fun refreshBackButton() {
-        val want = FleaTarget.isViewing(this) && overlay == null && !CaptureState.isActive
+        val want = FleaTarget.isViewing(this) && overlay == null && !CaptureState.isActive && !Collector.running
         val b = backButton
         if (want) {
             if (b == null) addBackButton()
             else if (!b.isAttachedToWindow) { removeBackButtonNow(); addBackButton() }
-            else clampBackButton()
+            else {
+                clampBackButton()
+                val c = collectButton
+                if (c == null || !c.isAttachedToWindow) { removeCollectButtonNow(); addCollectButton() }
+                else placeCollectButton()
+            }
         } else if (b != null) {
             removeBackButtonNow()
         }
@@ -421,6 +440,7 @@ class ScrollService : AccessibilityService() {
                         lp.x = (startX - dx.toInt()).coerceIn(0, (w - v.width).coerceAtLeast(0))
                         lp.y = (startY + dy.toInt()).coerceIn(0, (h - v.height).coerceAtLeast(0))
                         try { wm.updateViewLayout(v, lp) } catch (_: Throwable) {}
+                        placeCollectButton()
                     }
                 }
                 MotionEvent.ACTION_UP -> {
@@ -440,9 +460,149 @@ class ScrollService : AccessibilityService() {
             backParams = lp
         } catch (_: Throwable) {
         }
+        addCollectButton()
+    }
+
+    // ---------- v1.2.0 「収集開始」浮動ボタン（「戻る」の左に並べる。出す・消すは「戻る」と同じ時） ----------
+    private var collectButton: View? = null
+    private var collectParams: WindowManager.LayoutParams? = null
+
+    private fun addCollectButton() {
+        if (backButton == null || collectButton != null) return
+        val dp = { v: Float -> TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics).toInt() }
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val btn = TextView(this).apply {
+            text = "収集開始"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            paint.isFakeBoldText = true
+            gravity = Gravity.CENTER
+            setPadding(dp(18f), dp(12f), dp(18f), dp(12f))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(18f).toFloat()
+                setColor(Color.argb(230, 46, 125, 50))
+            }
+            elevation = dp(6f).toFloat()
+            setOnClickListener { Collector.start(this@ScrollService) }
+        }
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply { gravity = Gravity.END or Gravity.TOP }
+        collectParams = lp
+        computeCollectPos(lp)
+        try {
+            wm.addView(btn, lp)
+            collectButton = btn
+            backButton?.post { placeCollectButton() }
+        } catch (_: Throwable) {
+            collectParams = null
+        }
+    }
+
+    /** 「戻る」の左隣（入らない時は「戻る」の上） */
+    private fun computeCollectPos(lp: WindowManager.LayoutParams) {
+        val b = backButton ?: return
+        val bp = backParams ?: return
+        val dp = { v: Float -> TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics).toInt() }
+        val (w, _) = screenSize()
+        val bw = if (b.width > 0) b.width else dp(80f)
+        val cw = collectButton?.width?.takeIf { it > 0 } ?: dp(130f)
+        val bh = if (b.height > 0) b.height else dp(56f)
+        val ch = collectButton?.height?.takeIf { it > 0 } ?: bh
+        val nx = bp.x + bw + dp(10f)
+        if (nx + cw <= w) { lp.x = nx; lp.y = bp.y }
+        else { lp.x = bp.x; lp.y = (bp.y - ch - dp(10f)).let { if (it < 0) bp.y + bh + dp(10f) else it } }
+    }
+
+    private fun placeCollectButton() {
+        val c = collectButton ?: return
+        val lp = collectParams ?: return
+        val ox = lp.x; val oy = lp.y
+        computeCollectPos(lp)
+        if (ox != lp.x || oy != lp.y) {
+            try { (getSystemService(Context.WINDOW_SERVICE) as WindowManager).updateViewLayout(c, lp) } catch (_: Throwable) {}
+        }
+    }
+
+    private fun removeCollectButtonNow() {
+        val v = collectButton ?: return
+        try { (getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeView(v) } catch (_: Throwable) {}
+        collectButton = null
+        collectParams = null
+    }
+
+    /** v1.2.0 一番大きいスクロールできる部品を1画面分進める（ユーザー補助の「次へスクロール」）。どのスレッドからでも可 */
+    fun scrollForward(): Boolean {
+        var best: android.view.accessibility.AccessibilityNodeInfo? = null
+        var bestArea = 0L
+        val r = android.graphics.Rect()
+        try {
+            val roots = ArrayList<android.view.accessibility.AccessibilityNodeInfo>()
+            for (w in windows) {
+                if (w.type != android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                val root = w.root ?: continue
+                if (root.packageName?.toString() == packageName) continue
+                roots += root
+            }
+            if (roots.isEmpty()) rootInActiveWindow?.let { if (it.packageName?.toString() != packageName) roots += it }
+            val stack = ArrayDeque<android.view.accessibility.AccessibilityNodeInfo>()
+            roots.forEach { stack.addLast(it) }
+            var seen = 0
+            while (stack.isNotEmpty() && seen < 20000) {
+                val n = stack.removeLast()
+                seen++
+                if (n.isScrollable && n.isVisibleToUser &&
+                    n.actionList.any { it.id == android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD }
+                ) {
+                    n.getBoundsInScreen(r)
+                    val area = r.width().toLong() * r.height().toLong()
+                    if (area > bestArea) { bestArea = area; best = n }
+                }
+                for (k in 0 until n.childCount) n.getChild(k)?.let { stack.addLast(it) }
+            }
+        } catch (_: Throwable) {
+        }
+        return try {
+            best?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) == true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /** v1.2.0 読んだ文字の部品（「次のページ」等）を押す。押せる親まで上る。だめなら画面上の位置を指で押す */
+    fun clickNode(rn: RNode): Boolean {
+        val n = rn.ref as? android.view.accessibility.AccessibilityNodeInfo ?: return false
+        try {
+            n.refresh()
+            n.performAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.id)
+            Thread.sleep(600)
+            n.refresh()
+            var c: android.view.accessibility.AccessibilityNodeInfo? = n
+            var depth = 0
+            while (c != null && depth < 8) {
+                if (c.isClickable && c.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)) return true
+                c = c.parent
+                depth++
+            }
+            val r = android.graphics.Rect()
+            n.getBoundsInScreen(r)
+            val (w, h) = screenSize()
+            if (r.width() > 0 && r.height() > 0 && r.centerX() in 1 until w && r.centerY() in 1 until h) {
+                val path = Path().apply { moveTo(r.exactCenterX(), r.exactCenterY()) }
+                return dispatchAndWait(GestureDescription.StrokeDescription(path, 0, 80))
+            }
+        } catch (_: Throwable) {
+        }
+        return false
     }
 
     private fun removeBackButtonNow() {
+        removeCollectButtonNow()
         val v = backButton ?: return
         try {
             (getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeView(v)
@@ -503,20 +663,14 @@ class ScrollService : AccessibilityService() {
     /** 1行に収める（文字の中の改行は ⏎ に置き換える。省略はしない） */
     private fun one(s: CharSequence): String = s.toString().replace("\r\n", "⏎").replace("\n", "⏎").replace("\r", "⏎")
 
-    private fun dumpScreen(pkgAtPress: String?, clsAtPress: String?): String {
-        val sb = StringBuilder()
-        val now = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.JAPAN).format(java.util.Date())
-        val (sw, sh) = screenSize()
-        sb.append("画面の裏の文字（メルコレドロイド v").append(BuildConfig.VERSION_NAME).append("）\n")
-        sb.append("日時: ").append(now).append("\n")
-        sb.append("前に出ていたアプリ: ").append(appLabel(pkgAtPress)).append(" (").append(pkgAtPress ?: "不明").append(")\n")
-        sb.append("画面の種類: ").append(clsAtPress ?: "不明").append("\n")
-        sb.append("画面の大きさ: ").append(sw).append("x").append(sh).append("\n")
-        sb.append("検索ワード: ").append(FleaTarget.keywords(this).joinToString(" ").ifEmpty { "(なし)" }).append("\n")
-        sb.append("開いたURL: ").append(FleaTarget.url(this) ?: "(なし)").append("\n")
-        sb.append("書式: 番号 | 種類 | 文字 | 位置 左,上-右,下 | 押せるか | 見えるか | 部品 | id\n")
+    /** 読んだ窓と文字（v1.1.7 のダンプと v1.2.0 の収集で同じ読み方） */
+    class ReadResult(val windows: List<String>, val nodes: List<RNode>, val hitMax: Boolean)
 
-        // 読む窓：自分の浮動ボタン（ユーザー補助の浮動）と自分のアプリ以外の全部
+    /**
+     * 自分の浮動ボタン（ユーザー補助の浮動）と自分のアプリ以外の全部の窓を、深さ優先・上から順に読む。
+     * どのスレッドから呼んでもよい。読めた物は返すだけで、保存も送信もしない。
+     */
+    fun readNodes(maxNodes: Int = DUMP_MAX_NODES): ReadResult {
         val roots = ArrayList<Pair<String, android.view.accessibility.AccessibilityNodeInfo>>()
         try {
             for (w in windows) {
@@ -533,24 +687,19 @@ class ScrollService : AccessibilityService() {
                 if (r.packageName?.toString() != packageName) roots += "窓 操作中の画面 / ${r.packageName}" to r
             }
         }
-        if (roots.isEmpty()) {
-            sb.append("\n読める窓がありませんでした（ユーザー補助がオフ、または画面がまだ出ていない）\n")
-            return sb.toString()
-        }
-
-        var no = 0
+        val out = ArrayList<RNode>()
         var nodes = 0
-        var hidden = 0
+        var cardNo = 0
         val r = android.graphics.Rect()
-        for ((label, root) in roots) {
-            sb.append("\n===== ").append(label).append(" =====\n")
-            // 深さ優先で上から順（画面の並びに近い順）。親が押せるかも引き継ぐ
-            val stack = ArrayDeque<Pair<android.view.accessibility.AccessibilityNodeInfo, Boolean>>()
-            stack.addLast(root to false)
-            while (stack.isNotEmpty() && nodes < DUMP_MAX_NODES) {
-                val (n, parentClickable) = stack.removeLast()
+        roots.forEachIndexed { wi, (_, root) ->
+            // (部品, 親が押せるか, 一番近い押せる部品の番号)
+            val stack = ArrayDeque<Triple<android.view.accessibility.AccessibilityNodeInfo, Boolean, Int>>()
+            stack.addLast(Triple(root, false, 0))
+            while (stack.isNotEmpty() && nodes < maxNodes) {
+                val (n, parentClickable, parentCard) = stack.removeLast()
                 nodes++
                 val clickable = n.isClickable
+                val card = if (clickable) ++cardNo else parentCard
                 val press = when {
                     clickable && n.isLongClickable -> "押せる・長押し可"
                     clickable -> "押せる"
@@ -560,16 +709,11 @@ class ScrollService : AccessibilityService() {
                 }
                 val visible = n.isVisibleToUser
                 n.getBoundsInScreen(r)
-                val pos = "${r.left},${r.top}-${r.right},${r.bottom}"
                 val cls = n.className?.toString()?.substringAfterLast('.') ?: ""
                 val id = n.viewIdResourceName?.substringAfter(":id/") ?: ""
                 fun add(kind: String, v: CharSequence?) {
                     if (v == null || v.isBlank()) return
-                    no++
-                    if (!visible) hidden++
-                    sb.append(no).append(" | ").append(kind).append(" | ").append(one(v)).append(" | ").append(pos)
-                        .append(" | ").append(press).append(" | ").append(if (visible) "見える" else "見えない")
-                        .append(" | ").append(cls).append(" | ").append(id).append("\n")
+                    out += RNode(kind, v.toString(), r.left, r.top, r.right, r.bottom, press, visible, cls, id, card, wi, n)
                 }
                 add("表示文字", n.text)
                 add("説明文", n.contentDescription)
@@ -580,11 +724,45 @@ class ScrollService : AccessibilityService() {
                 val kids = ArrayList<android.view.accessibility.AccessibilityNodeInfo>()
                 for (k in 0 until n.childCount) n.getChild(k)?.let { kids += it }
                 // 後ろから積むと先頭の子から取り出せる
-                for (k in kids.indices.reversed()) stack.addLast(kids[k] to (parentClickable || clickable))
+                for (k in kids.indices.reversed()) stack.addLast(Triple(kids[k], parentClickable || clickable, card))
             }
         }
-        sb.append("\n合計: 文字 ").append(no).append(" 個（うち見えない ").append(hidden).append(" 個）、部品 ").append(nodes).append(" 個\n")
-        if (nodes >= DUMP_MAX_NODES) sb.append("部品が多すぎるため ").append(DUMP_MAX_NODES).append(" 個で読むのを止めました\n")
+        return ReadResult(roots.map { it.first }, out, nodes >= maxNodes)
+    }
+
+    private fun dumpScreen(pkgAtPress: String?, clsAtPress: String?): String {
+        val sb = StringBuilder()
+        val now = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.JAPAN).format(java.util.Date())
+        val (sw, sh) = screenSize()
+        sb.append("画面の裏の文字（メルコレドロイド v").append(BuildConfig.VERSION_NAME).append("）\n")
+        sb.append("日時: ").append(now).append("\n")
+        sb.append("前に出ていたアプリ: ").append(appLabel(pkgAtPress)).append(" (").append(pkgAtPress ?: "不明").append(")\n")
+        sb.append("画面の種類: ").append(clsAtPress ?: "不明").append("\n")
+        sb.append("画面の大きさ: ").append(sw).append("x").append(sh).append("\n")
+        sb.append("検索ワード: ").append(FleaTarget.keywords(this).joinToString(" ").ifEmpty { "(なし)" }).append("\n")
+        sb.append("開いたURL: ").append(FleaTarget.url(this) ?: "(なし)").append("\n")
+        sb.append("書式: 番号 | 種類 | 文字 | 位置 左,上-右,下 | 押せるか | 見えるか | 部品 | id\n")
+
+        val rr = readNodes()
+        if (rr.windows.isEmpty()) {
+            sb.append("\n読める窓がありませんでした（ユーザー補助がオフ、または画面がまだ出ていない）\n")
+            return sb.toString()
+        }
+        var no = 0
+        var hidden = 0
+        var lastWin = -1
+        for (n in rr.nodes) {
+            while (lastWin < n.window) { lastWin++; sb.append("\n===== ").append(rr.windows[lastWin]).append(" =====\n") }
+            no++
+            if (!n.visible) hidden++
+            sb.append(no).append(" | ").append(n.kind).append(" | ").append(one(n.text)).append(" | ")
+                .append(n.left).append(',').append(n.top).append('-').append(n.right).append(',').append(n.bottom)
+                .append(" | ").append(n.press).append(" | ").append(if (n.visible) "見える" else "見えない")
+                .append(" | ").append(n.cls).append(" | ").append(n.id).append("\n")
+        }
+        while (lastWin < rr.windows.size - 1) { lastWin++; sb.append("\n===== ").append(rr.windows[lastWin]).append(" =====\n") }
+        sb.append("\n合計: 文字 ").append(no).append(" 個（うち見えない ").append(hidden).append(" 個）\n")
+        if (rr.hitMax) sb.append("部品が多すぎるため ").append(DUMP_MAX_NODES).append(" 個で読むのを止めました\n")
         return sb.toString()
     }
 

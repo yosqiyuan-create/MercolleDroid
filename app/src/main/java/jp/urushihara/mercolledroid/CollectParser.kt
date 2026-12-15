@@ -1,0 +1,218 @@
+package jp.urushihara.mercolledroid
+
+import java.text.Normalizer
+
+/**
+ * v1.2.0 裏の文字で収集する：画面の裏の文字（ユーザー補助で読める文字）から商品を1件ずつ取り出す。
+ * Android に頼らない（パソコンで模型データを流して確かめられるように）。
+ */
+
+/** 読めた文字1つ（v1.1.7 のダンプの1行と同じ中身） */
+class RNode(
+    val kind: String,          // 表示文字・説明文・ヒント・状態 など
+    val text: String,
+    val left: Int, val top: Int, val right: Int, val bottom: Int,
+    val press: String,         // 押せる・長押し可・押せる部品の中・押せない
+    val visible: Boolean,
+    val cls: String,
+    val id: String,
+    /** 一番近い「押せる」部品（自分を含む）の番号。0＝無し。同じ番号の文字は同じ商品カード */
+    val card: Int,
+    /** 窓の番号（ダンプの見出し用） */
+    val window: Int,
+    /** 元の部品（押す時に使う。パソコンの確認では null） */
+    val ref: Any? = null,
+)
+
+enum class Site(val label: String) {
+    MERCARI("メルカリ"), YFLEA("ヤフーフリマ"), RAKUMA("ラクマ"), YAUCTION("ヤフオク"), OTHER("その他");
+
+    /** 「次のページ」を押して続けるサイト */
+    val paged: Boolean get() = this == YFLEA || this == RAKUMA || this == YAUCTION
+
+    companion object {
+        fun of(url: String?, pkg: String?): Site {
+            val u = (url ?: "").lowercase()
+            return when {
+                "mercari.com" in u -> MERCARI
+                "paypayfleamarket" in u -> YFLEA
+                "fril.jp" in u || "rakuma" in u -> RAKUMA
+                "auctions.yahoo.co.jp" in u -> YAUCTION
+                pkg == "com.kouzoh.mercari" -> MERCARI
+                pkg == "jp.co.yahoo.android.paypayfleamarket" -> YFLEA
+                pkg == "jp.co.fablic.fril" -> RAKUMA
+                pkg == "jp.co.yahoo.android.yauction" -> YAUCTION
+                else -> OTHER
+            }
+        }
+    }
+}
+
+/** site：空＝開いたサイトのまま。ヤフオク落札相場のヤフーフリマ分は「ヤフオク(ヤフーフリマ)」 */
+class Item(val name: String, val price: Int, val mark: String, val site: String = "") {
+    val key: String get() = norm(name) + "\t" + price
+}
+
+class ParsedRead(
+    val items: List<Item>,
+    /** 除外した物（ヤフーフリマのヤフオク差し込み、ヤフオクの製品カタログ欄など）。重複を除くための鍵 */
+    val excluded: List<String>,
+    /** 件数表示など（ログに出す） */
+    val notes: List<String>,
+)
+
+fun norm(s: String): String =
+    Normalizer.normalize(s, Normalizer.Form.NFKC).replace(Regex("\\s+"), " ").trim().lowercase()
+
+object CollectParser {
+
+    private val PRICE = Regex("(現在\\s*)?[¥￥]\\s?([0-9][0-9,]*)|(現在\\s*)?([0-9][0-9,]*)\\s?円(\\s*[〜～~])?")
+    private val COUNT_NOTE = Regex("約?\\s?[0-9][0-9,]*\\s?件中|[0-9][0-9,]*\\s?件(の|が)?(検索結果|見つかりました|ヒット)")
+    private val SUMMARY = Regex("落札相場|(最安|平均|最高)(値|価格|落札価格)?\\s*[:：]?\\s*[¥￥]?\\s?[0-9]|^(最安|平均|最高)(値|価格)?$")
+    private val YFLEA_IN_AUCTION = Regex("ヤフーフリマ|PayPayフリマ|Yahoo!フリマ")
+    private val SOLD = Regex("売り切れ|売切|SOLD|[Ss]old")
+    /** 値段と間違えない行（送料・開始価格・即決・ポイント等） */
+    private val NOT_PRICE = Regex("送料|開始|即決|ポイント|%|％|入札|残り|還元|クーポン|最大|あと|OFF|off|割引|値下げ|円引")
+    /** 商品名にしない行 */
+    private val NOT_NAME = Regex(
+        "^(いいね！?|いいね\\s?[0-9]+|[0-9]+\\s?いいね|SOLD|sold|売り切れ|売切|送料込み?|送料無料|送料別|PR|広告|新着|値下げ|" +
+            "オークション|入札.*|落札(価格|日|日時)?.*|開始(価格)?|即決(価格)?|現在(価格)?|価格|送料.*|終了.*|あなたのお探しの製品|商品の画像|画像|もっと見る|すべて見る|次へ|前へ|次のページ|" +
+            "絞り込み|並び替え|おすすめ順|新しい順|検索|戻る|メニュー|ホーム|お気に入り|" +
+            "[0-9]+件出品中|[0-9,]+\\s?件中.*|約.*件中.*|最大.*|.*ポイント.*|.*%.*|残り.*|[0-9:/ 　.-]+)$"
+    )
+    private val CUT_TAIL = Regex("\\s*(いいね！?|最大[0-9]+%|送料|PayPay|ポイント|残り|入札).*$")
+
+    fun price(s: String): Int? = s.replace(",", "").toIntOrNull()
+
+    fun parse(nodes: List<RNode>, site: Site, closed: Boolean): ParsedRead {
+        val items = ArrayList<Item>()
+        val excluded = ArrayList<String>()
+        val notes = LinkedHashSet<String>()
+
+        // 商品カードごと（押せる部品ごと）にまとめる。押せる部品の外の文字は1つずつ
+        val groups = LinkedHashMap<String, MutableList<String>>()
+        var solo = 0
+        for (n in nodes) {
+            if (n.kind == "ヒント") continue
+            val t = n.text.replace(Regex("[\\r\\n]+"), " ").trim()
+            if (t.isEmpty()) continue
+            COUNT_NOTE.find(t)?.let { notes += it.value.trim() }
+            val g = if (n.card != 0) "c${n.card}" else "s${solo++}"
+            val list = groups.getOrPut(g) { ArrayList() }
+            if (t !in list) list += t
+        }
+
+        for (raw in groups.values) {
+            val strs = mergeYen(raw)
+            parseGroup(strs, site, closed, items, excluded)
+        }
+        return ParsedRead(items, excluded, notes.toList())
+    }
+
+    /** 「¥」と「4,800」が別々の文字になっている時はつなげる */
+    private fun mergeYen(raw: List<String>): List<String> {
+        val out = ArrayList<String>()
+        var i = 0
+        while (i < raw.size) {
+            val s = raw[i]
+            if ((s == "¥" || s == "￥") && i + 1 < raw.size && raw[i + 1].matches(Regex("[0-9][0-9,]*"))) {
+                out += "¥" + raw[i + 1]; i += 2; continue
+            }
+            out += s; i++
+        }
+        return out
+    }
+
+    private class P(val str: Int, val start: Int, val end: Int, val value: Int, val current: Boolean, val tilde: Boolean, val skip: Boolean, val rakusatsu: Boolean)
+
+    private fun parseGroup(strs: List<String>, site: Site, closed: Boolean, items: MutableList<Item>, excluded: MutableList<String>) {
+        val prices = ArrayList<P>()
+        strs.forEachIndexed { si, s ->
+            for (m in PRICE.findAll(s)) {
+                val yen = m.groups[2]?.value ?: m.groups[4]?.value ?: continue
+                val v = price(yen) ?: continue
+                if (v <= 0) continue
+                val current = m.groups[1] != null || m.groups[3] != null || s.trimStart().startsWith("現在")
+                val tilde = m.groups[5] != null
+                // 値段の前の短い見出し（「送料 700円」「開始価格 1円」）で値段かどうかを決める
+                val before = s.substring(0, m.range.first)
+                val head = before.takeLast(8)
+                // 見出しが別の文字になっている時（「開始」「1,000円」）は1つ前の文字を見る
+                val label = if (before.isBlank()) strs.getOrNull(si - 1)?.takeIf { it.length <= 10 && it.none { c -> c.isDigit() } } ?: "" else ""
+                val skip = NOT_PRICE.containsMatchIn(head) || (before.length <= 8 && NOT_PRICE.containsMatchIn(before)) ||
+                    NOT_PRICE.containsMatchIn(label) || NOT_PRICE.containsMatchIn(s.substring(m.range.last + 1).take(4))
+                val raku = ("落札" in head || "落札" in before.takeLast(12) || "落札" in label) && "開始" !in head && "開始" !in label
+                prices += P(si, m.range.first, m.range.last + 1, v, current, tilde, skip, raku)
+            }
+        }
+        if (prices.isEmpty()) return
+        val joined = strs.joinToString(" ")
+        val sold = SOLD.containsMatchIn(joined)
+
+        // ---- 除外 ----
+        if (site == Site.YAUCTION && (prices.any { it.tilde } || Regex("[0-9]+\\s?件出品中").containsMatchIn(joined))) {
+            excluded += "catalog\t" + norm(joined); return
+        }
+        // ヤフオク落札相場の上のまとめ（180日間の落札相場・最安・平均・最高）は商品ではない
+        if (site == Site.YAUCTION && SUMMARY.containsMatchIn(joined)) {
+            excluded += "summary\t" + norm(joined); return
+        }
+
+        val good = prices.filter { !it.skip }
+        if (good.isEmpty()) return
+
+        // 1つのカードに値段が2つ以上・商品名らしい行も2つ以上 → カードの区切りが取れていないので、上から順に組にする
+        val names = strs.indices.filter { nameOf(strs[it]) != null && prices.none { p -> p.str == it } }
+        val distinctGood = good.map { it.str }.distinct()
+        if (distinctGood.size >= 2 && names.size >= 2 && site != Site.YAUCTION) {
+            var lastName: String? = null
+            strs.forEachIndexed { si, s ->
+                val ps = good.filter { it.str == si }
+                if (ps.isEmpty()) { nameOf(s)?.let { lastName = it }; return@forEachIndexed }
+                val p = ps.last()
+                val inline = nameOf(s.substring(0, p.start))
+                val nm = inline ?: lastName
+                if (nm != null) add(nm, p, s, site, closed, SOLD.containsMatchIn(s), items, excluded)
+                lastName = null
+            }
+            return
+        }
+
+        // 1件として読む
+        val p = when {
+            // 落札相場は「落札◯円」だけ（「開始◯円」は NOT_PRICE で外してある）
+            site == Site.YAUCTION && closed -> good.firstOrNull { it.rakusatsu } ?: good.firstOrNull { !it.current } ?: good.first()
+            site == Site.YAUCTION -> good.firstOrNull { it.current } ?: good.first()
+            // ヤフーフリマは1行の末尾の値段
+            else -> good.last()
+        }
+        val s = strs[p.str]
+        if (p.current && site == Site.YFLEA) { excluded += "auction\t" + norm(joined); return }
+        val inline = nameOf(s.substring(0, p.start))
+        val nm = inline ?: strs.indices.filter { it != p.str }.mapNotNull { nameOf(strs[it]) }.maxByOrNull { it.length } ?: return
+        val siteLabel = if (site == Site.YAUCTION && YFLEA_IN_AUCTION.containsMatchIn(joined)) "ヤフオク(ヤフーフリマ)" else ""
+        add(nm, p, s, site, closed, sold, items, excluded, siteLabel)
+    }
+
+    private fun add(name: String, p: P, s: String, site: Site, closed: Boolean, sold: Boolean, items: MutableList<Item>, excluded: MutableList<String>, siteLabel: String = "") {
+        if (p.current && site == Site.YFLEA) { excluded += "auction\t" + norm(name) + "\t" + p.value; return }
+        val marks = ArrayList<String>()
+        if (site == Site.YAUCTION && closed) marks += "落札"
+        else if (sold) marks += "売り切れ"
+        if (p.current && site == Site.MERCARI) marks += "オークション"
+        items += Item(name, p.value, marks.joinToString("・"), siteLabel)
+    }
+
+    /** 商品名にできる文字なら整えて返す */
+    fun nameOf(raw: String): String? {
+        var s = raw.replace(Regex("[\\r\\n]+"), " ").trim()
+        s = s.replace(Regex("(の)?(商品)?画像$"), "").trim()
+        s = s.replace(CUT_TAIL, "").trim()
+        s = s.trim(' ', '　', '|', '｜', '/', '・', ',', '、')
+        if (s.length < 3) return null
+        if (NOT_NAME.matches(s)) return null
+        if (PRICE.matches(s)) return null
+        if (s.all { it.isDigit() || it in ",.:/ -¥￥円" }) return null
+        return s
+    }
+}
