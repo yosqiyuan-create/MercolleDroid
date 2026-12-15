@@ -41,6 +41,7 @@ object Collector {
         val url = FleaTarget.url(svc)
         val site = Site.of(url, svc.frontPackage())
         val closed = url?.contains("closedsearch") == true
+        soldOnly = site == Site.YFLEA && url?.contains("status=sold") == true
         val word = FleaTarget.keywords(svc).joinToString(" ")
         // 収集中は「戻る」「収集開始」を出さない（撮影と同じく、終わったらこのアプリへ戻る）
         FleaTarget.endViewing(svc)
@@ -49,7 +50,7 @@ object Collector {
         // v1.2.1 ログの先頭は前に出ているアプリ（Chrome で開けているか一目で分かるように）
         val front = svc.frontPackage()
         CollectState.log("アプリ ${front ?: "不明"} ${svc.appLabel(front)}")
-        CollectState.log("開始 ${site.label} $word${if (closed) " 落札相場" else ""}")
+        CollectState.log("開始 ${site.label} $word${if (closed) " 落札相場" else ""}${if (soldOnly) " 売れた商品だけ" else ""}")
         url?.let { CollectState.log("URL $it") }
         svc.showCollectOverlay { stopReq = true }
         Thread({ run(svc, site, closed) }, "collector").start()
@@ -91,6 +92,9 @@ object Collector {
     private fun unseen(rr: ScrollService.ReadResult, site: Site, closed: Boolean, seen: Set<String>): Int =
         CollectParser.parse(rr.nodes, site, closed).items.map { it.key }.distinct().count { it !in seen }
 
+    /** v1.2.9 売れた商品だけの検索（ヤフーフリマ ?status=sold）なら、取れた商品は全部「売り切れ」 */
+    @Volatile private var soldOnly = false
+
     private fun run(svc: ScrollService, site: Site, closed: Boolean) {
         var reason = ""
         try {
@@ -122,7 +126,7 @@ object Collector {
                     if (extra <= 0) continue
                     if (seen.add(k)) {
                         val it = list.first()
-                        CollectState.add(it.name, it.price, it.mark, it.site)
+                        CollectState.add(it.name, it.price, if (soldOnly && "売り切れ" !in it.mark) listOf("売り切れ", it.mark).filter { m -> m.isNotEmpty() }.joinToString("・") else it.mark, it.site)
                         nNew++
                         nDup += extra - 1
                     } else {
@@ -144,9 +148,9 @@ object Collector {
                 CollectState.dup += nDup
                 CollectState.excluded = excludedKeys.size
                 pr.notes.forEach { if (notes.add(it)) CollectState.log("件数 $it") }
-                val sold = pr.items.count { "売り切れ" in it.mark || "落札" in it.mark }
+                val sold = if (soldOnly) pr.items.size else pr.items.count { "売り切れ" in it.mark || "落札" in it.mark }
                 val auc = pr.items.count { "オークション" in it.mark }
-                val normal = pr.items.size - pr.items.count { it.mark.isNotEmpty() }
+                val normal = if (soldOnly) 0 else pr.items.size - pr.items.count { it.mark.isNotEmpty() }
                 CollectState.log(
                     "読み$round 文字${rr.nodes.size} 見える${visibleCount(rr)} カード${pr.cards} 取出${pr.items.size}" +
                         "(通常$normal 売切$sold オク$auc) 未取出${pr.missed.size} 新規$nNew 重複$nDup 除外$nEx 計${CollectState.count()}"
@@ -163,7 +167,7 @@ object Collector {
                         if (st.isEmpty()) "販売状況の表示 見つからず"
                         else "販売状況の表示 " + st.joinToString(" | ") { "「$it」" }
                     )
-                    if (pr.soldShown == 0) CollectState.log("売り切れ表示なし この画面では売れた商品が出ていない")
+                    if (pr.soldShown == 0 && !soldOnly) CollectState.log("売り切れ表示なし この画面では売れた商品が出ていない")
                 }
                 // v1.2.5 1件も取れなかった時は画面の文字数を出す（アプリの画面の形が違う時に「戻る」長押しで確かめる目安）
                 if (pr.items.isEmpty()) CollectState.log("取れず 文字${rr.nodes.size} 見える${visibleCount(rr)} カード${pr.cards} 窓${rr.windows.size}")

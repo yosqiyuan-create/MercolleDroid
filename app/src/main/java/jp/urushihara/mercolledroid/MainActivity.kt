@@ -694,8 +694,19 @@ class MainActivity : Activity() {
         return Uri.parse("https://auctions.yahoo.co.jp/closedsearch/closedsearch").buildUpon().appendQueryParameter("p", p).build()
     }
 
+    /**
+     * v1.2.9 ヤフーフリマは売れた商品だけの検索（?status=sold）を開く（漆原さん指定）。取れた商品は全部「売り切れ」
+     */
+    private fun toSoldSearch(u: Uri): Uri {
+        if (u.host != "paypayfleamarket.yahoo.co.jp") return u
+        if (!(u.path ?: "").startsWith("/search")) return u
+        val b = u.buildUpon().clearQuery()
+        for (k in u.queryParameterNames) if (k != "status") u.getQueryParameters(k).forEach { b.appendQueryParameter(k, it) }
+        return b.appendQueryParameter("status", "sold").build()
+    }
+
     private fun openOutside(u0: Uri) {
-        val u = toClosedSearch(u0)
+        val u = toSoldSearch(toClosedSearch(u0))
         try {
             val i = if (u.scheme == "intent") Intent.parseUri(u.toString(), Intent.URI_INTENT_SCHEME)
             else Intent(Intent.ACTION_VIEW, u)
