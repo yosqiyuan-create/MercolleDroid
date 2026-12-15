@@ -195,10 +195,11 @@ class CaptureService : Service() {
 
     /**
      * 撮影前に、「開く」で開いた検索画面が前に出ているのを確かめる（v1.1.3）。
-     * 確かめ方（検索画面の特徴）：前のアプリがこのアプリでもホーム画面でもなく、
-     *  - 画面に検索ワード（「開く」を押した時のメルコレの検索ワード）が出ている
-     *  - 値段（¥1,234 や 1,234円）が MIN_PRICES 個以上出ている＝商品一覧
-     * の両方を満たす事。画面の文字はユーザー補助で読む（この確認の時だけ。保存も送信もしない）。
+     * 確かめ方（検索画面の特徴。v1.1.5）：前のアプリがこのアプリでもホーム画面でもなく、次のどれかを満たす事
+     *  - 検索ワード（「開く」を押した時のメルコレの検索ワード）＋並び替え・絞り込みの表示（SORT_WORDS）
+     *  - 検索ワード＋値段の表示1個以上
+     *  - 値段の表示 MIN_PRICES 個以上
+     *    値段＝¥1,234・1,234円・数字だけの 2500 など画面の文字はユーザー補助で読む（この確認の時だけ。保存も送信もしない）。
      * v1.1.2 の「画面の指紋の一致率」は、端末の画面の撮り方の違いで 0% になり使えなかったのでやめた。
      * 前に出し方（v1.1.4）：「開く」と同じ URL をもう一度渡す（MainActivity が撮影開始の直後に1回、ここで出し直し）。
      * アプリの起動 Intent（メルカリのトップ／登録画面になる）と「最近使ったアプリ」2回（Facebook 等が出た）は使わない。
@@ -257,12 +258,25 @@ class CaptureService : Service() {
                 parts.size > 1 && parts.all { p -> norm.any { it.contains(p) } }
             }
         }
-        val prices = texts.count { PRICE.containsMatchIn(it) }
-        val ok = hit != null && prices >= MIN_PRICES
+        // 値段：「¥7,500」「7,500円」はどこに出ていても数える（1つの文字の中に複数あれば全部）。
+        // 「2500」「7,500」のような数字だけの表示（その文字全体が数字）も値段として数える
+        val prices = texts.sumOf { t ->
+            val n = PRICE.findAll(t).count()
+            if (n > 0) n else if (BARE_PRICE.matches(t.trim())) 1 else 0
+        }
+        val sortWord = SORT_WORDS.firstOrNull { w -> norm.any { it.contains(normalize(w)) } }
+        // 検索画面と認める条件（v1.1.5。どれか1つ）
+        val a1 = hit != null && sortWord != null          // 検索ワード＋並び替え・絞り込みの表示
+        val a2 = hit != null && prices >= 1               // 検索ワード＋値段1個以上
+        val a3 = prices >= MIN_PRICES                     // 値段3個以上
+        val ok = a1 || a2 || a3
         val sample = texts.asSequence().map { it.replace('\n', ' ').trim() }.filter { it.isNotEmpty() }
-            .distinct().take(8).joinToString("｜") { if (it.length > 16) it.take(16) + "…" else it }
-        val detail = "$what、検索ワード${if (hit != null) "あり（$hit）" else "なし"}、値段の表示 ${prices}個" +
-            "（検索ワードあり＋値段 ${MIN_PRICES}個以上で検索画面）、画面の文字の例: $sample"
+            .distinct().take(12).joinToString("｜") { if (it.length > 16) it.take(16) + "…" else it }
+        val mark = { b: Boolean -> if (b) "○" else "×" }
+        val detail = "$what、検索ワード${if (hit != null) "あり（$hit）" else "なし"}、" +
+            "並び替え・絞り込みの表示${if (sortWord != null) "あり（$sortWord）" else "なし"}、値段の表示 ${prices}個。" +
+            "判定の内訳：検索ワード＋並び替え ${mark(a1)}／検索ワード＋値段1個以上 ${mark(a2)}／値段${MIN_PRICES}個以上 ${mark(a3)}" +
+            "（どれか○で検索画面）、画面の文字の例: $sample"
         return ok to detail
     }
 
@@ -396,6 +410,14 @@ class CaptureService : Service() {
         const val LOOKS = 3
         /** 値段の表示（¥1,234・￥1234・1,234円） */
         val PRICE = Regex("[¥￥]\\s?[0-9][0-9,]*|[0-9][0-9,]*\\s?円")
+        /** 数字だけの値段の表示（2500・7,500・12,000）。3桁以上 */
+        val BARE_PRICE = Regex("[0-9]{1,3}(,[0-9]{3})+|[0-9]{3,7}")
+        /** 検索結果の画面に出る並び替え・絞り込みの表示（メルカリ・Yahoo!フリマ・ラクマ・ヤフオク） */
+        val SORT_WORDS = listOf(
+            "絞り込み", "絞込み", "絞込", "並び替え", "並べ替え", "おすすめ順", "新しい順", "新着順", "人気順",
+            "価格の安い順", "価格の高い順", "安い順", "高い順", "販売中のみ", "売り切れ", "販売状況", "検索結果",
+            "検索条件", "入札件数", "残り時間", "落札"
+        )
         /** 浮動ボタンを消してから撮るまでの待ち */
         const val OVERLAY_HIDE_MS = 250L
         /** 念のための上限（ずっと終わらない画面への備え） */

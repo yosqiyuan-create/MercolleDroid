@@ -11,7 +11,7 @@
 
 ## 画面
 
-- 上の帯：「メルコレドロイド by Urushihara v1.1.4」、「更新」ボタン、「撮影開始」ボタン（撮影中は「止める」）、撮った枚数と状態
+- 上の帯：「メルコレドロイド by Urushihara v1.1.5」、「更新」ボタン、「撮影開始」ボタン（撮影中は「止める」）、撮った枚数と状態
 - ユーザー補助がオフの時だけ：「ユーザー補助：オフ」と「設定を開く」
 - その下：メルコレの画面（取り込み／照合／設定）
 - 撮影中：フリマの画面の右端に赤い**浮動ボタン**（撮った枚数と「止める」）
@@ -27,7 +27,7 @@
 ### 1. APK を取り込む
 
 タブレットのブラウザ（Chrome など）で
-<https://github.com/yosqiyuan-create/MercolleDroid/releases/latest> を開き、「Assets」の `MercolleDroid-v1.1.4.apk`（数字は版で変わります）をタップしてダウンロード → 開いて「インストール」。
+<https://github.com/yosqiyuan-create/MercolleDroid/releases/latest> を開き、「Assets」の `MercolleDroid-v1.1.5.apk`（数字は版で変わります）をタップしてダウンロード → 開いて「インストール」。
 
 - 「この提供元のアプリはインストールできません」と出たら「設定」→「この提供元のアプリを許可」をオン → 戻って「インストール」
 - Google Play プロテクトが止めたら「詳細」→「インストールする（安全でない可能性あり）」（Google Play に出していない個人用アプリのため）
@@ -62,7 +62,7 @@
 
 ### 撮影開始で止まった時
 
-- 撮影は、前に出た画面が検索画面である事（「開く」を押した時のメルコレの検索ワードが画面に出ていて、値段の表示が3つ以上ある）を確かめてから始めます。確かめられない時は、違う画面を撮らないように**撮影を始めずに止まり**、エラーの全文に理由（何の画面が出ていたか・検索ワードの有無・値段の表示の数・画面の文字の例）を書きます。
+- 撮影は、前に出た画面が検索画面である事を確かめてから始めます。次のどれかで検索画面と見ます：「開く」を押した時のメルコレの検索ワード＋「絞り込み」「おすすめ順」などの並び替え・絞り込みの表示／検索ワード＋値段の表示1つ以上／値段の表示3つ以上（値段＝¥7,500・7,500円・2500 など）。確かめられない時は、違う画面を撮らないように**撮影を始めずに止まり**、エラーの全文に理由（何の画面が出ていたか・検索ワードの有無・値段の表示の数・画面の文字の例）を書きます（判定の内訳つき）。
 - フリマの検索画面で「戻る」ボタンを押してメルコレドロイドに戻ってから「撮影開始」を押してください。
 - 版を上げた時、端末によってはユーザー補助がオフに戻る事があります（「ユーザー補助：オフ」が出たらオンにし直してください）。
 
@@ -96,9 +96,9 @@ Secrets の登録などは要りません。
 
 ## 新しい版の出し方
 
-1. `app/build.gradle.kts` の `appVersionName`（例 `1.1.5`）と `appVersionCode`（1 ずつ増やす）を上げる。`version.json` の `version` も同じに
+1. `app/build.gradle.kts` の `appVersionName`（例 `1.1.6`）と `appVersionCode`（1 ずつ増やす）を上げる。`version.json` の `version` も同じに
 2. `RELEASE_NOTES.md` を書き換える
-3. git up で上げる → 自動でリリース `v1.1.5` と `MercolleDroid-v1.1.5.apk` ができます（同じ版を上げ直した時は APK が差し替わります）
+3. git up で上げる → 自動でリリース `v1.1.6` と `MercolleDroid-v1.1.6.apk` ができます（同じ版を上げ直した時は APK が差し替わります）
 4. タブレットでダウンロードして**上書きインストール**（データは残ります）
 
 ## 署名キー
@@ -130,7 +130,7 @@ Secrets の登録などは要りません。
   - 決まり（漆原さん指定）：判定で消す処理は入れない。ホーム画面で出る問題は「開く」の時だけ出す事で防ぐ
 - 前のアプリの記録（撮影開始の待ちに使う）：このアプリ自身の浮動ボタンのイベントは数えない（MainActivity のイベントだけ数える）
 - 「更新」：`Updater`。api.github.com の releases/latest を見て、tag_name（v を除く）を数字で比べ、新しければ .apk の asset を PackageInstaller のセッションに流し込んで commit。確認画面は `InstallResultReceiver` が出す。REQUEST_INSTALL_PACKAGES 使用
-- 撮影開始時の画面（v1.1.4）：画面共有の許可後、MainActivity が「開く」と同じ URL の Intent（`FleaTarget.bringBackIntent`：ACTION_VIEW＋BROWSABLE＋`Browser.EXTRA_APPLICATION_ID`）を送る。`CaptureService.bringFleaToFront` が 1.5秒おきに3回 `checkScreen`、だめなら同じ Intent を送り直して同様に（計3回）。検索画面＝前のアプリがこのアプリ・ホーム以外、かつ画面の文字（`ScrollService.collectScreenTexts`）に検索ワード（`FleaTarget.keywords`）があり、値段が3つ以上。全部だめならエラーで止まる（各回の理由・開いた URL をエラー全文に）
+- 撮影開始時の画面（v1.1.4）：画面共有の許可後、MainActivity が「開く」と同じ URL の Intent（`FleaTarget.bringBackIntent`：ACTION_VIEW＋BROWSABLE＋`Browser.EXTRA_APPLICATION_ID`）を送る。`CaptureService.bringFleaToFront` が 1.5秒おきに3回 `checkScreen`、だめなら同じ Intent を送り直して同様に（計3回）。検索画面＝前のアプリがこのアプリ・ホーム以外、かつ画面の文字（`ScrollService.collectScreenTexts`）で、検索ワード（`FleaTarget.keywords`）＋並び替え表示（`SORT_WORDS`）／検索ワード＋値段1以上／値段3以上 のどれか（v1.1.5。v1.1.4 までは「検索ワード＋値段3以上」で、メルカリの検索画面で値段が2個しか読めず止まった）。全部だめならエラーで止まる（各回の理由・開いた URL をエラー全文に）
   - 使わない物：アプリの起動 Intent（v1.0.3〜1.0.7：メルカリのトップ／登録画面になった）、「最近使ったアプリ」2回（v1.0.8〜1.1.3：端末によって Facebook 等、別のアプリが出た）、画面の指紋の一致率（v1.1.2：実機で 0%）
   - v1.1.1 までは「このアプリ・ホーム以外のアプリが前」だけで撮り、同じアプリの別の画面を撮っていた
 - 外部ライブラリなし
