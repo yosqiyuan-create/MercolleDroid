@@ -162,7 +162,7 @@ object Collector {
     private const val MAX_MS = 3 * 60 * 60 * 1000L
     private const val READ_MAX_NODES = 20000
 
-    private val NEXT_EXACT = Regex("^(次へ|次へ\\s?[>＞›»]|次のページ|次のページへ|次の[0-9]+件|次\\s?[>＞›»]|[>＞›»]|next|Next|NEXT)$")
+    private val NEXT_EXACT = Regex("^(次へ|次へ\\s?[>＞›»]|次のページ|次のページへ|次の[0-9]+件|次\\s?[>＞›»]|[>＞›»]|next|Next|NEXT|Next page|Go to next search page|次の検索ページへ移動)$")
 
     /** v1.2.10 1つの検索ワードを 販売中 → 売り切れ の2回に分けて集める。ONE＝1回だけ（ヤフオク落札相場・その他） */
     enum class Stage(val label: String) { ON_SALE("販売中"), SOLD("売り切れ"), ONE(""),
@@ -494,6 +494,7 @@ object Collector {
         CollectState.siteStarted(c.site.label)
         if (c.site == Site.SOFMAP) pickUsedTab(svc)
         if (stopReq) return "止める"
+        if (c.site == Site.EBAY) return runEbay(svc, c)
         if (c.site != Site.HARDOFF) return runPhase(svc, c, Stage.SHOP)
         val r = runPhase(svc, c, Stage.ON_SALE)
         if (r.startsWith("エラー") || r.startsWith("確認画面") || r == "止める" || r == "裏文字に商品名なし") return r
@@ -507,6 +508,26 @@ object Collector {
         sleepUnlessStopped(SWITCH_WAIT_MS + rl(0, 2000))
         return runPhase(svc, c, Stage.SOLD_MARKED)
     }
+
+    /**
+     * v1.2.19 eBay：売れた物（Sold listings・日本から）→ 販売中（同じ検索の Sold を外した物）の2回。混ぜない。
+     * 売れた物で「裏文字に商品名なし」なら販売中も集めない
+     */
+    private fun runEbay(svc: ScrollService, c: Ctx): String {
+        val r = runPhase(svc, c, Stage.SOLD)
+        if (r.startsWith("エラー") || r.startsWith("確認画面") || r == "止める" || r == "裏文字に商品名なし") return r
+        val u = ShopSites.ebayActiveUrl(c.curUrl) ?: return r
+        stopReq = false
+        CollectState.log("切り替え 販売中へ")
+        sleepUnlessStopped(rl(5_000, 15_000))
+        if (stopReq) return "止める"
+        if (!openInChrome(svc, u)) return r
+        c.curUrl = u
+        sleepUnlessStopped(SWITCH_WAIT_MS + rl(0, 2500))
+        return runPhase(svc, c, Stage.ON_SALE)
+    }
+
+    private fun today(): String = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
 
     /** ソフマップ：「中古商品」タブを押して中古だけにする */
     private fun pickUsedTab(svc: ScrollService) {
@@ -691,6 +712,8 @@ object Collector {
                     return@run
                 }
                 if (pr0.items.none { it.id.isNotEmpty() }) CollectState.log("${site.label} 商品IDなし")
+                if (site == Site.EBAY && stage == Stage.SOLD && pr0.items.none { it.soldDate.isNotEmpty() })
+                    CollectState.log("eBay 売れた日なし（集めた日時で代用）")
             }
             while (true) {
                 if (stopReq) { reason = "止める"; break }
@@ -711,7 +734,10 @@ object Collector {
                     if (stage == Stage.SOLD_MARKED && list.none { "売り切れ" in it.mark }) continue
                     if (seen.add(k)) {
                         val it = list.first()
-                        CollectState.add(it.name, it.price, markFor(stage, it.mark), it.site.ifEmpty { site.label }, it.cond, it.high, it.stock, it.id)
+                        CollectState.add(it.name, it.price, markFor(stage, it.mark), it.site.ifEmpty { site.label }, it.cond, it.high, it.stock, it.id,
+                            it.currency, it.amount, it.ship,
+                            // v1.2.19 eBay の売れた物で売れた日が読めない時は、集めた日で代用
+                            it.soldDate.ifEmpty { if (site == Site.EBAY && stage == Stage.SOLD) today() else "" })
                         nNew++
                         nDup += extra - 1
                     } else {

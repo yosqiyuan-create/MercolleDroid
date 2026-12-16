@@ -19,7 +19,9 @@ object CollectState {
 
     /** v1.2.17 cond＝区分（新品・中古・状態ランク）、high＝範囲の高い方、stock＝在庫数、id＝商品ID（お店のサイト） */
     class CItem(val name: String, val price: Int, val mark: String, val site: String, val word: String, val at: Long,
-                val cond: String = "", val high: Int = 0, val stock: String = "", val id: String = "")
+                val cond: String = "", val high: Int = 0, val stock: String = "", val id: String = "",
+                /** v1.2.19 eBay：通貨・元の通貨のままの金額・送料・売れた日 */
+                val currency: String = "", val amount: String = "", val ship: String = "", val soldDate: String = "")
 
     /** v1.2.17 サイトごとの重複・除外の数（結果にサイトごとの件数を出す） */
     private val siteDup = LinkedHashMap<String, Int>()
@@ -136,7 +138,8 @@ object CollectState {
             f("items.tsv")?.takeIf { it.exists() }?.readLines()?.forEach { l ->
                 val p = l.split('\t')
                 if (p.size >= 6) items += CItem(p[0], p[1].toIntOrNull() ?: 0, p[2], p[3], p[4], p[5].toLongOrNull() ?: 0,
-                    p.getOrElse(6) { "" }, p.getOrNull(7)?.toIntOrNull() ?: 0, p.getOrElse(8) { "" }, p.getOrElse(9) { "" })
+                    p.getOrElse(6) { "" }, p.getOrNull(7)?.toIntOrNull() ?: 0, p.getOrElse(8) { "" }, p.getOrElse(9) { "" },
+                    p.getOrElse(10) { "" }, p.getOrElse(11) { "" }, p.getOrElse(12) { "" }, p.getOrElse(13) { "" })
             }
             f("log.txt")?.takeIf { it.exists() }?.readLines()?.let { log += it }
             val wasRunning = o.optString("phase") == Phase.RUNNING.name
@@ -172,11 +175,12 @@ object CollectState {
         changed()
     }
 
-    fun add(name: String, price: Int, mark: String, itemSite: String = "", cond: String = "", high: Int = 0, stock: String = "", id: String = "") {
+    fun add(name: String, price: Int, mark: String, itemSite: String = "", cond: String = "", high: Int = 0, stock: String = "", id: String = "",
+            currency: String = "", amount: String = "", ship: String = "", soldDate: String = "") {
         synchronized(this) {
-            val it = CItem(name, price, mark, itemSite.ifEmpty { site }, word, System.currentTimeMillis(), cond, high, stock, id)
+            val it = CItem(name, price, mark, itemSite.ifEmpty { site }, word, System.currentTimeMillis(), cond, high, stock, id, currency, amount, ship, soldDate)
             items += it
-            appendFile("items.tsv", "${esc(it.name)}\t${it.price}\t${it.mark}\t${it.site}\t${esc(it.word)}\t${it.at}\t${esc(it.cond)}\t${it.high}\t${esc(it.stock)}\t${esc(it.id)}")
+            appendFile("items.tsv", "${esc(it.name)}\t${it.price}\t${it.mark}\t${it.site}\t${esc(it.word)}\t${it.at}\t${esc(it.cond)}\t${it.high}\t${esc(it.stock)}\t${esc(it.id)}\t${it.currency}\t${it.amount}\t${esc(it.ship)}\t${it.soldDate}")
         }
     }
 
@@ -250,7 +254,8 @@ object CollectState {
     /** 画面に出す一覧（商品名 / 値段 / 通常・売り切れ・オークション・落札 / サイト / 検索ワード） */
     fun listText(): String = synchronized(this) {
         items.joinToString("\n") {
-            "${it.name} / ¥${"%,d".format(it.price)}${if (it.high > 0) "〜¥" + "%,d".format(it.high) else ""} / ${markLabel(it.mark)}" +
+            (if (it.currency.isNotEmpty()) "${it.name} / ${it.currency} ${it.amount}${if (it.high > 0) "〜" + it.high else ""}${if (it.ship.isNotEmpty()) " 送料" + it.ship else ""}${if (it.soldDate.isNotEmpty()) " 売れた日" + it.soldDate else ""} / ${markLabel(it.mark)}"
+            else "${it.name} / ¥${"%,d".format(it.price)}${if (it.high > 0) "〜¥" + "%,d".format(it.high) else ""} / ${markLabel(it.mark)}") +
                 "${if (it.cond.isNotEmpty()) " / " + it.cond else ""}${if (it.stock.isNotEmpty()) " / 在庫" + it.stock else ""} / ${it.site} / ${it.word}"
         }
     }
@@ -258,11 +263,13 @@ object CollectState {
     /**
      * 1件1行・タブ区切り（商品名、値段、売り切れ、サイト、検索ワード、日時）。コピーとファイル保存で同じ。
      * v1.2.17 後ろに 区分、高い値段（範囲の時）、在庫、商品ID を足した（前の6列は今までどおり）
+     * v1.2.19 さらに後ろに 通貨、元の通貨のままの金額、送料、売れた日（eBay。他のサイトは空）
      */
     fun tsv(): String = synchronized(this) {
         items.joinToString("") {
             "${esc(it.name)}\t${it.price}\t${markLabel(it.mark)}\t${it.site}\t${esc(it.word)}\t${dateFmt.format(Date(it.at))}" +
-                "\t${esc(it.cond)}\t${if (it.high > 0) it.high.toString() else ""}\t${esc(it.stock)}\t${esc(it.id)}\n"
+                "\t${esc(it.cond)}\t${if (it.high > 0) it.high.toString() else ""}\t${esc(it.stock)}\t${esc(it.id)}" +
+                "\t${it.currency}\t${it.amount}\t${esc(it.ship)}\t${it.soldDate}\n"
         }
     }
 

@@ -707,6 +707,7 @@ class MainActivity : Activity() {
         "iosys" -> Site.IOSYS
         "sofmap" -> Site.SOFMAP
         "geo" -> Site.GEO
+        "ebay" -> Site.EBAY
         "other" -> Site.OTHER
         else -> null
     }

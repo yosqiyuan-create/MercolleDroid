@@ -45,6 +45,7 @@ object ShopParser {
     }
 
     fun parse(nodes: List<RNode>, site: Site): ParsedRead {
+        if (site == Site.EBAY) return EbayParser.parse(nodes)
         val items = ArrayList<Item>()
         val excluded = ArrayList<String>()
         val notes = LinkedHashSet<String>()

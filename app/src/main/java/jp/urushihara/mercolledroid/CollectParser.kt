@@ -29,6 +29,8 @@ enum class Site(val label: String) {
     // v1.2.17 お店のサイト（Chrome の Web 版）。販売中と売り切れ（品切れ・在庫なし）が1つの一覧に混ざる
     SURUGAYA("駿河屋"), BOOKOFF("ブックオフ"), HARDOFF("ハードオフ"), NETOFF("ネットオフ"),
     IOSYS("イオシス"), SOFMAP("ソフマップ中古"), GEO("ゲオモバイル"),
+    // v1.2.19 eBay（日本から出品された物。売れた物と販売中を別々に）
+    EBAY("eBay"),
     OTHER("その他");
 
     /** v1.2.17 お店のサイト（読み方が違う） */
@@ -38,7 +40,7 @@ enum class Site(val label: String) {
     val paged: Boolean get() = this == YFLEA || this == RAKUMA || this == YAUCTION || (shop && this != SOFMAP)
 
     companion object {
-        val SHOPS = listOf(SURUGAYA, BOOKOFF, HARDOFF, NETOFF, IOSYS, SOFMAP, GEO)
+        val SHOPS = listOf(SURUGAYA, BOOKOFF, HARDOFF, NETOFF, IOSYS, SOFMAP, GEO, EBAY)
 
         fun of(url: String?, pkg: String?): Site {
             val u = (url ?: "").lowercase()
@@ -54,6 +56,7 @@ enum class Site(val label: String) {
                 "iosys.co.jp" in u -> IOSYS
                 "sofmap.com" in u -> SOFMAP
                 "geo-online.co.jp" in u -> GEO
+                "ebay." in u -> EBAY
                 pkg == "com.kouzoh.mercari" -> MERCARI
                 pkg == "jp.co.yahoo.android.paypayfleamarket" -> YFLEA
                 pkg == "jp.co.fablic.fril" -> RAKUMA
@@ -67,8 +70,12 @@ enum class Site(val label: String) {
 /** site：空＝開いたサイトのまま。ヤフオク落札相場のヤフーフリマ分は「ヤフオク(ヤフーフリマ)」 */
 /** v1.2.17 cond＝区分（新品・中古・状態ランク等）、high＝値段が範囲の時の高い方、stock＝在庫数、id＝商品ID（お店のサイトだけ） */
 class Item(val name: String, val price: Int, val mark: String, val site: String = "",
-           val cond: String = "", val high: Int = 0, val stock: String = "", val id: String = "") {
-    val key: String get() = norm(name) + "\t" + price
+           val cond: String = "", val high: Int = 0, val stock: String = "", val id: String = "",
+           /** v1.2.19 eBay：通貨（USD・JPY 等）、元の通貨のままの金額（"123.45"）、送料（"+$20.00"・"Free"）、売れた日（yyyy-MM-dd） */
+           val currency: String = "", val amount: String = "", val ship: String = "", val soldDate: String = "") {
+    /** 同じ物の目印。eBay は 商品ID（無ければ商品名＋金額）＋売れた日（同じ日の同じ物は増やさない、日が違えば残す） */
+    val key: String get() = if (currency.isNotEmpty()) (if (id.isNotEmpty()) "id:$id" else norm(name) + "\t" + amount) + "\t" + soldDate
+        else norm(name) + "\t" + price
 }
 
 class ParsedRead(
