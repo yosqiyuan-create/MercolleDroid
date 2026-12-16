@@ -223,26 +223,6 @@ class MainActivity : Activity() {
         bar.addView(updateBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             leftMargin = dp(10f)
         })
-        // v1.2.17 お店のサイト（駿河屋ほか）を開く・順番に全部集める
-        bar.addView(Button(this).apply {
-            text = "他サイト"
-            isAllCaps = false
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setTextColor(Color.rgb(55, 71, 79))
-            minHeight = 0
-            minimumHeight = 0
-            minWidth = 0
-            minimumWidth = 0
-            background = GradientDrawable().apply {
-                cornerRadius = dp(8f).toFloat()
-                setColor(Color.WHITE)
-                setStroke(dp(1f), Color.rgb(176, 190, 197))
-            }
-            setPadding(dp(12f), dp(4f), dp(12f), dp(4f))
-            setOnClickListener { onShopSitesPressed() }
-        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            leftMargin = dp(8f)
-        })
         bar.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
         statusView = TextView(this).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
@@ -714,31 +694,51 @@ class MainActivity : Activity() {
         return Uri.parse("https://auctions.yahoo.co.jp/closedsearch/closedsearch").buildUpon().appendQueryParameter("p", p).build()
     }
 
-    /** v1.2.17「他サイト」：メルコレの検索ワードで、お店のサイトを1つ開く（収集開始は浮動ボタン）か、順番に全部集める */
-    private fun onShopSitesPressed() {
-        web.evaluateJavascript(KEYWORD_JS) { r ->
-            val w = (try { org.json.JSONTokener(r).nextValue() as? String } catch (_: Throwable) { null })?.trim().orEmpty()
-            if (w.isEmpty()) {
-                Toast.makeText(this, "検索ワードを入れてください", Toast.LENGTH_SHORT).show()
-                return@evaluateJavascript
+    /** メルコレのサイトのボタンの id → サイト（v1.2.18。サイト選びはメルコレ側だけ） */
+    private fun siteOfId(id: String): Site? = when (id) {
+        "mercari" -> Site.MERCARI
+        "rakuma" -> Site.RAKUMA
+        "yfleamarket" -> Site.YFLEA
+        "yauction" -> Site.YAUCTION
+        "surugaya" -> Site.SURUGAYA
+        "bookoff" -> Site.BOOKOFF
+        "hardoff" -> Site.HARDOFF
+        "netoff" -> Site.NETOFF
+        "iosys" -> Site.IOSYS
+        "sofmap" -> Site.SOFMAP
+        "geo" -> Site.GEO
+        "other" -> Site.OTHER
+        else -> null
+    }
+
+    /**
+     * v1.2.18 メルコレのサイトのボタンから：そのサイトの検索を開き、開いたら自動で収集を始める。
+     * 開き方は今まで通り（メルカリ・ラクマはアプリ、他は Chrome）。お店のサイトの URL はこちらで作る（ソフマップ・ゲオは Shift_JIS）
+     */
+    private fun collectFromMercolle(id: String, word0: String, url0: String) {
+        val word = word0.trim()
+        val site = siteOfId(id)
+        if (word.isEmpty()) { Toast.makeText(this, "検索ワードを入れてください", Toast.LENGTH_SHORT).show(); return }
+        if (Collector.running || Collector.waitingSold) { Toast.makeText(this, "収集中です", Toast.LENGTH_SHORT).show(); return }
+        val url = (if (site != null && site.shop) ShopSites.url(site, word) else null) ?: url0.trim()
+        if (url.isEmpty()) { Toast.makeText(this, "検索のURLがありません", Toast.LENGTH_SHORT).show(); return }
+        val svc = ScrollService.instance
+        openOutside(Uri.parse(url))
+        // openOutside は検索ワードを消してから非同期で読み直すので、渡された言葉をここで覚え直す
+        FleaTarget.setKeyword(this, word)
+        if (svc == null) { Toast.makeText(this, "ユーザー補助がオフなので開くだけです", Toast.LENGTH_LONG).show(); return }
+        val me = packageName
+        Thread({
+            // 開くのを待つ（毎回違う時間）。このアプリが前のままなら、最大10秒まで待つ
+            Thread.sleep(4500L + (Math.random() * 3000).toLong())
+            var t = 0
+            while (t < 20 && (svc.frontPackage() == null || svc.frontPackage() == me)) { Thread.sleep(500); t++ }
+            if (svc.frontPackage() == me) {
+                runOnUiThread { Toast.makeText(this, "サイトが開かなかったので収集を始めませんでした", Toast.LENGTH_LONG).show() }
+                return@Thread
             }
-            val sites = Site.SHOPS
-            val names = sites.map { it.label } + "${sites.size}サイト順番に全部"
-            android.app.AlertDialog.Builder(this)
-                .setTitle(w)
-                .setItems(names.toTypedArray()) { _, which ->
-                    if (which < sites.size) {
-                        ShopSites.url(sites[which], w)?.let { openOutside(Uri.parse(it)) }
-                    } else {
-                        val svc = ScrollService.instance
-                        if (svc == null) Toast.makeText(this, "ユーザー補助をオンにしてください", Toast.LENGTH_LONG).show()
-                        else if (Collector.running) Toast.makeText(this, "収集中です", Toast.LENGTH_SHORT).show()
-                        else Collector.startMulti(svc, sites, w)
-                    }
-                }
-                .setNegativeButton("閉じる", null)
-                .show()
-        }
+            runOnUiThread { if (!Collector.running) Collector.start(svc) }
+        }, "auto-collect").start()
     }
 
     private fun openOutside(u0: Uri) {
@@ -840,6 +840,16 @@ class MainActivity : Activity() {
     }
 
     inner class Bridge {
+        /** v1.2.18 メルコレのサイトのボタン：押したサイト（id）・検索ワード・メルコレが作った検索 URL */
+        @JavascriptInterface
+        fun collect(site: String, word: String, url: String) {
+            runOnUiThread { collectFromMercolle(site, word, url) }
+        }
+
+        /** v1.2.18 メルコレが「ドロイドの中で動いているか」を確かめる用 */
+        @JavascriptInterface
+        fun version(): String = BuildConfig.VERSION_NAME
+
         @JavascriptInterface
         fun importDone(n: Int) {
             runOnUiThread {

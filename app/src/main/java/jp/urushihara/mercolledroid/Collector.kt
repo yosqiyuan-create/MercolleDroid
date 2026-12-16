@@ -541,60 +541,6 @@ object Collector {
         false
     }
 
-    /**
-     * v1.2.17 お店のサイトを順番に全部集める（メイン画面の「他サイト」→「順番に全部」）。
-     * 1サイトずつ Chrome で開いて集め、次のサイトの前は10〜30秒あける。
-     * 「裏文字に商品名なし」のサイトは飛ばして次へ。エラー・確認画面・止めるで全体を止める（やり直さない）
-     */
-    fun startMulti(svc: ScrollService, sites: List<Site>, word: String) {
-        if (running || CaptureState.isActive) return
-        running = true
-        stopReq = false
-        waitingSold = false
-        FleaTarget.endViewing(svc)
-        CollectState.begin("${sites.size}サイト", word)
-        exTotal.clear()
-        CollectState.log("開始 ${sites.size}サイト順番に $word（${sites.joinToString("・") { it.label }}）")
-        svc.showCollectOverlay { stopReq = true }
-        Thread({
-            var label = ""
-            try {
-                var done = true
-                for ((i, site) in sites.withIndex()) {
-                    if (stopReq) { label = reasonLabel("止める"); done = false; break }
-                    if (i > 0) {
-                        val w = rl(10_000, 30_000)
-                        CollectState.log("次のサイトまで${w / 1000}秒")
-                        sleepUnlessStopped(w)
-                        if (stopReq) { label = reasonLabel("止める"); done = false; break }
-                    }
-                    val url = ShopSites.url(site, word) ?: continue
-                    CollectState.log("サイト ${site.label} 開始")
-                    if (!openInChrome(svc, url)) continue
-                    sleepUnlessStopped(rl(4_500, 7_500))
-                    val front = svc.frontPackage()
-                    CollectState.log("アプリ ${front ?: "不明"} ${svc.appLabel(front)}")
-                    val c = Ctx(site, false, word, url)
-                    ctx = c
-                    val r = runShopSite(svc, c)
-                    CollectState.log("サイト ${site.label} 終わり ${reasonLabel(r)}")
-                    if (r == "止める" || r.startsWith("エラー") || r.startsWith("確認画面")) { label = "${site.label}で止まった：${reasonLabel(r)}"; done = false; break }
-                    stopReq = false
-                }
-                if (done) label = "${sites.size}サイト終わり"
-            } catch (t: Throwable) {
-                val text = try { App.fullText(t, "収集中にエラーが起きました") } catch (_: Throwable) { t.toString() }
-                label = "エラー: ${t.javaClass.simpleName}: ${t.message ?: ""}"
-                try { CollectState.errorText = text; CollectState.log("エラー\n$text") } catch (_: Throwable) {}
-            } finally {
-                running = false
-                finishUp(svc, label)
-                try { svc.removeOverlay() } catch (_: Throwable) {}
-                svc.bringAppToFront()
-            }
-        }, "collector").start()
-    }
-
     // ---------- v1.2.16 たまに商品を1つ開いて少し見て戻る ----------
     private var forwardSincePeek = 0
     private var needPeek = 0
