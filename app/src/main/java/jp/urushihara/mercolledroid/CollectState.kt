@@ -17,7 +17,18 @@ import java.util.Locale
 object CollectState {
     enum class Phase { IDLE, RUNNING, DONE }
 
-    class CItem(val name: String, val price: Int, val mark: String, val site: String, val word: String, val at: Long)
+    /** v1.2.17 cond＝区分（新品・中古・状態ランク）、high＝範囲の高い方、stock＝在庫数、id＝商品ID（お店のサイト） */
+    class CItem(val name: String, val price: Int, val mark: String, val site: String, val word: String, val at: Long,
+                val cond: String = "", val high: Int = 0, val stock: String = "", val id: String = "")
+
+    /** v1.2.17 サイトごとの重複・除外の数（結果にサイトごとの件数を出す） */
+    private val siteDup = LinkedHashMap<String, Int>()
+    private val siteEx = LinkedHashMap<String, Int>()
+    fun addSiteDup(site: String, n: Int) { if (n > 0) synchronized(this) { siteDup[site] = (siteDup[site] ?: 0) + n } }
+    fun addSiteEx(site: String, n: Int) { if (n > 0) synchronized(this) { siteEx[site] = (siteEx[site] ?: 0) + n } }
+    /** 収集したサイト（件数0でも結果に出す） */
+    private val sitesRun = LinkedHashSet<String>()
+    fun siteStarted(site: String) { synchronized(this) { sitesRun += site } }
 
     @Volatile var phase = Phase.IDLE
         private set
@@ -85,6 +96,9 @@ object CollectState {
                 .put("dup", dup).put("excluded", excluded)
                 .put("savedPath", savedPath ?: "").put("reason", reason).put("error", errorText ?: "")
                 .put("resultClosed", resultClosed).put("logHidden", logHidden)
+                .put("siteDup", JSONObject(synchronized(this) { HashMap(siteDup) } as Map<*, *>))
+                .put("siteEx", JSONObject(synchronized(this) { HashMap(siteEx) } as Map<*, *>))
+                .put("sitesRun", org.json.JSONArray(synchronized(this) { sitesRun.toList() }))
             f("state.json")?.writeText(o.toString())
         } catch (_: Throwable) {
         }
@@ -115,9 +129,14 @@ object CollectState {
             resultClosed = o.optBoolean("resultClosed")
             logHidden = o.optBoolean("logHidden")
             items.clear(); log.clear()
+            siteDup.clear(); siteEx.clear(); sitesRun.clear()
+            o.optJSONObject("siteDup")?.let { j -> j.keys().forEach { k -> siteDup[k] = j.optInt(k) } }
+            o.optJSONObject("siteEx")?.let { j -> j.keys().forEach { k -> siteEx[k] = j.optInt(k) } }
+            o.optJSONArray("sitesRun")?.let { a -> for (i in 0 until a.length()) sitesRun += a.optString(i) }
             f("items.tsv")?.takeIf { it.exists() }?.readLines()?.forEach { l ->
                 val p = l.split('\t')
-                if (p.size >= 6) items += CItem(p[0], p[1].toIntOrNull() ?: 0, p[2], p[3], p[4], p[5].toLongOrNull() ?: 0)
+                if (p.size >= 6) items += CItem(p[0], p[1].toIntOrNull() ?: 0, p[2], p[3], p[4], p[5].toLongOrNull() ?: 0,
+                    p.getOrElse(6) { "" }, p.getOrNull(7)?.toIntOrNull() ?: 0, p.getOrElse(8) { "" }, p.getOrElse(9) { "" })
             }
             f("log.txt")?.takeIf { it.exists() }?.readLines()?.let { log += it }
             val wasRunning = o.optString("phase") == Phase.RUNNING.name
@@ -134,6 +153,7 @@ object CollectState {
     fun begin(site: String, word: String) {
         synchronized(this) {
             items.clear(); log.clear()
+            siteDup.clear(); siteEx.clear(); sitesRun.clear()
             try { f("items.tsv")?.delete(); f("log.txt")?.delete() } catch (_: Throwable) {}
         }
         this.site = site
@@ -152,11 +172,11 @@ object CollectState {
         changed()
     }
 
-    fun add(name: String, price: Int, mark: String, itemSite: String = "") {
+    fun add(name: String, price: Int, mark: String, itemSite: String = "", cond: String = "", high: Int = 0, stock: String = "", id: String = "") {
         synchronized(this) {
-            val it = CItem(name, price, mark, itemSite.ifEmpty { site }, word, System.currentTimeMillis())
+            val it = CItem(name, price, mark, itemSite.ifEmpty { site }, word, System.currentTimeMillis(), cond, high, stock, id)
             items += it
-            appendFile("items.tsv", "${esc(it.name)}\t${it.price}\t${it.mark}\t${it.site}\t${esc(it.word)}\t${it.at}")
+            appendFile("items.tsv", "${esc(it.name)}\t${it.price}\t${it.mark}\t${it.site}\t${esc(it.word)}\t${it.at}\t${esc(it.cond)}\t${it.high}\t${esc(it.stock)}\t${esc(it.id)}")
         }
     }
 
@@ -207,19 +227,43 @@ object CollectState {
                 if (auc > 0) "うちオークション${auc}件" else null,
             ).joinToString(" ")
         }
-        return "新規${count()}件($parts) 重複${dup}件 除外${excluded}件 ${CaptureState.duration(elapsedMs())} ${"%.1f".format(perMinute())}件/分"
+        return "新規${count()}件($parts) 重複${dup}件 除外${excluded}件 ${CaptureState.duration(elapsedMs())} ${"%.1f".format(perMinute())}件/分" + siteLines()
+    }
+
+    /** v1.2.17 サイトごとの 新規・販売中・売り切れ・重複・除外（2サイト以上か、お店のサイトの時） */
+    private fun siteLines(): String = synchronized(this) {
+        val sites = LinkedHashSet<String>()
+        sites += sitesRun
+        items.forEach { sites += it.site }
+        val shop = Site.SHOPS.any { it.label in sites }
+        if (sites.size < 2 && !shop) return ""
+        sites.joinToString("") { st ->
+            val l = items.filter { it.site == st }
+            "\n$st 新規${l.size} 販売中${l.count { it.mark.startsWith("販売中") }} 売り切れ${l.count { "売り切れ" in it.mark }}" +
+                (l.count { "落札" in it.mark }.takeIf { it > 0 }?.let { " 落札$it" } ?: "") +
+                " 重複${siteDup[st] ?: 0} 除外${siteEx[st] ?: 0}"
+        }
     }
 
     private fun markLabel(m: String) = m.ifEmpty { "通常" }
 
     /** 画面に出す一覧（商品名 / 値段 / 通常・売り切れ・オークション・落札 / サイト / 検索ワード） */
     fun listText(): String = synchronized(this) {
-        items.joinToString("\n") { "${it.name} / ¥${"%,d".format(it.price)} / ${markLabel(it.mark)} / ${it.site} / ${it.word}" }
+        items.joinToString("\n") {
+            "${it.name} / ¥${"%,d".format(it.price)}${if (it.high > 0) "〜¥" + "%,d".format(it.high) else ""} / ${markLabel(it.mark)}" +
+                "${if (it.cond.isNotEmpty()) " / " + it.cond else ""}${if (it.stock.isNotEmpty()) " / 在庫" + it.stock else ""} / ${it.site} / ${it.word}"
+        }
     }
 
-    /** 1件1行・タブ区切り（商品名、値段、売り切れ、サイト、検索ワード、日時）。コピーとファイル保存で同じ */
+    /**
+     * 1件1行・タブ区切り（商品名、値段、売り切れ、サイト、検索ワード、日時）。コピーとファイル保存で同じ。
+     * v1.2.17 後ろに 区分、高い値段（範囲の時）、在庫、商品ID を足した（前の6列は今までどおり）
+     */
     fun tsv(): String = synchronized(this) {
-        items.joinToString("") { "${esc(it.name)}\t${it.price}\t${markLabel(it.mark)}\t${it.site}\t${esc(it.word)}\t${dateFmt.format(Date(it.at))}\n" }
+        items.joinToString("") {
+            "${esc(it.name)}\t${it.price}\t${markLabel(it.mark)}\t${it.site}\t${esc(it.word)}\t${dateFmt.format(Date(it.at))}" +
+                "\t${esc(it.cond)}\t${if (it.high > 0) it.high.toString() else ""}\t${esc(it.stock)}\t${esc(it.id)}\n"
+        }
     }
 
     fun logText(): String = synchronized(this) { log.joinToString("\n") }

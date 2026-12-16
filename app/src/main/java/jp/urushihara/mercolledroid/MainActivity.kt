@@ -223,6 +223,26 @@ class MainActivity : Activity() {
         bar.addView(updateBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             leftMargin = dp(10f)
         })
+        // v1.2.17 お店のサイト（駿河屋ほか）を開く・順番に全部集める
+        bar.addView(Button(this).apply {
+            text = "他サイト"
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextColor(Color.rgb(55, 71, 79))
+            minHeight = 0
+            minimumHeight = 0
+            minWidth = 0
+            minimumWidth = 0
+            background = GradientDrawable().apply {
+                cornerRadius = dp(8f).toFloat()
+                setColor(Color.WHITE)
+                setStroke(dp(1f), Color.rgb(176, 190, 197))
+            }
+            setPadding(dp(12f), dp(4f), dp(12f), dp(4f))
+            setOnClickListener { onShopSitesPressed() }
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            leftMargin = dp(8f)
+        })
         bar.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
         statusView = TextView(this).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
@@ -692,6 +712,33 @@ class MainActivity : Activity() {
         if (!(u.path ?: "").startsWith("/search")) return u
         val p = u.getQueryParameter("p") ?: return u
         return Uri.parse("https://auctions.yahoo.co.jp/closedsearch/closedsearch").buildUpon().appendQueryParameter("p", p).build()
+    }
+
+    /** v1.2.17「他サイト」：メルコレの検索ワードで、お店のサイトを1つ開く（収集開始は浮動ボタン）か、順番に全部集める */
+    private fun onShopSitesPressed() {
+        web.evaluateJavascript(KEYWORD_JS) { r ->
+            val w = (try { org.json.JSONTokener(r).nextValue() as? String } catch (_: Throwable) { null })?.trim().orEmpty()
+            if (w.isEmpty()) {
+                Toast.makeText(this, "検索ワードを入れてください", Toast.LENGTH_SHORT).show()
+                return@evaluateJavascript
+            }
+            val sites = Site.SHOPS
+            val names = sites.map { it.label } + "${sites.size}サイト順番に全部"
+            android.app.AlertDialog.Builder(this)
+                .setTitle(w)
+                .setItems(names.toTypedArray()) { _, which ->
+                    if (which < sites.size) {
+                        ShopSites.url(sites[which], w)?.let { openOutside(Uri.parse(it)) }
+                    } else {
+                        val svc = ScrollService.instance
+                        if (svc == null) Toast.makeText(this, "ユーザー補助をオンにしてください", Toast.LENGTH_LONG).show()
+                        else if (Collector.running) Toast.makeText(this, "収集中です", Toast.LENGTH_SHORT).show()
+                        else Collector.startMulti(svc, sites, w)
+                    }
+                }
+                .setNegativeButton("閉じる", null)
+                .show()
+        }
     }
 
     private fun openOutside(u0: Uri) {

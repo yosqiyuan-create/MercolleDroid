@@ -165,10 +165,16 @@ object Collector {
     private val NEXT_EXACT = Regex("^(次へ|次へ\\s?[>＞›»]|次のページ|次のページへ|次の[0-9]+件|次\\s?[>＞›»]|[>＞›»]|next|Next|NEXT)$")
 
     /** v1.2.10 1つの検索ワードを 販売中 → 売り切れ の2回に分けて集める。ONE＝1回だけ（ヤフオク落札相場・その他） */
-    enum class Stage(val label: String) { ON_SALE("販売中"), SOLD("売り切れ"), ONE("") }
+    enum class Stage(val label: String) { ON_SALE("販売中"), SOLD("売り切れ"), ONE(""),
+        /** v1.2.17 お店のサイト：1つの一覧に販売中と売り切れ（品切れ・在庫なし）が混ざる。印で分ける */
+        SHOP(""),
+        /** v1.2.17 ハードオフの2回目：販売終了の印がある物だけ取る */
+        SOLD_MARKED("売り切れ") }
 
     /** 1回の収集（販売中＋売り切れ）で共通の物 */
     private class Ctx(val site: Site, val closed: Boolean, val word: String, val url: String?) {
+        /** 今開いている検索の URL（ハードオフの2回目で変わる。次のページの URL を作る元） */
+        var curUrl: String? = url
         val seen = HashSet<String>()
         val excludedKeys = HashSet<String>()
         val notes = HashSet<String>()
@@ -241,6 +247,7 @@ object Collector {
         var reason = ""
         var waiting = false
         try {
+            if (c.site.shop) { reason = runShopSite(svc, c); return }
             reason = runPhase(svc, c, first)
             if (first == Stage.ON_SALE && !reason.startsWith("エラー") && !reason.startsWith("確認画面")) {
                 stopReq = false
@@ -472,6 +479,122 @@ object Collector {
     private fun unseen(rr: ScrollService.ReadResult, site: Site, closed: Boolean, seen: Set<String>): Int =
         CollectParser.parse(rr.nodes, site, closed).items.map { it.key }.distinct().count { it !in seen }
 
+    // ---------- v1.2.17 お店のサイト ----------
+    /** 最初の画面の裏の文字（1行1つ：種類・押せるか・カード番号・文字）。読み取りの形を確かめる用。端末の中のログだけ */
+    private fun logFirstScreen(site: Site, rr: ScrollService.ReadResult) {
+        val list = rr.nodes.filter { it.kind != "ヒント" && it.text.isNotBlank() }
+        CollectState.log("${site.label} 最初の画面の裏の文字 ${list.size}個${if (list.size > 400) "（先頭400個）" else ""}")
+        list.take(400).forEachIndexed { i, n ->
+            CollectState.log("裏 ${i + 1} ${n.kind} ${n.press}${if (n.card != 0) " c" + n.card else ""}${if (n.visible) "" else " 見えない"} ${CollectParser.clean(n.text).take(120)}")
+        }
+    }
+
+    /** お店のサイト1つ分を集める。ハードオフは 販売中（exso=1）→ 販売終了も出る検索 の2回。ソフマップは先に「中古商品」タブを押す */
+    private fun runShopSite(svc: ScrollService, c: Ctx): String {
+        CollectState.siteStarted(c.site.label)
+        if (c.site == Site.SOFMAP) pickUsedTab(svc)
+        if (stopReq) return "止める"
+        if (c.site != Site.HARDOFF) return runPhase(svc, c, Stage.SHOP)
+        val r = runPhase(svc, c, Stage.ON_SALE)
+        if (r.startsWith("エラー") || r.startsWith("確認画面") || r == "止める" || r == "裏文字に商品名なし") return r
+        val u = ShopSites.hardoffSoldUrl(c.curUrl) ?: return r
+        stopReq = false
+        CollectState.log("切り替え 売り切れへ（販売終了も出る検索）")
+        sleepUnlessStopped(rl(4_000, 12_000))
+        if (stopReq) return "止める"
+        if (!openInChrome(svc, u)) return r
+        c.curUrl = u
+        sleepUnlessStopped(SWITCH_WAIT_MS + rl(0, 2000))
+        return runPhase(svc, c, Stage.SOLD_MARKED)
+    }
+
+    /** ソフマップ：「中古商品」タブを押して中古だけにする */
+    private fun pickUsedTab(svc: ScrollService) {
+        sleepUnlessStopped(rl(1500, 3500))
+        val list = svc.clickables()
+        val cand = list.filter { k ->
+            val a = CollectParser.clean(k.all)
+            k.visible && "中古" in a && a.length <= 20 && !PRICE_IN.containsMatchIn(a) && k.right > k.left && k.bottom > k.top
+        }.sortedBy { it.top }
+        val k = cand.firstOrNull { "中古商品" in CollectParser.clean(it.all) } ?: cand.firstOrNull()
+        if (k == null) {
+            CollectState.log("ソフマップ 中古商品タブなし（このまま集める）")
+            logTopClickables(svc, list, "ソフマップ")
+            return
+        }
+        clickLog(svc, k, "中古商品タブ")
+        sleepUnlessStopped(rl(3000, 5500))
+    }
+
+    /** URL を Chrome で開く（同じタブを使い回す） */
+    private fun openInChrome(svc: ScrollService, u: String): Boolean = try {
+        val i = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(u))
+            .addCategory(android.content.Intent.CATEGORY_BROWSABLE)
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            .putExtra(android.provider.Browser.EXTRA_APPLICATION_ID, svc.packageName)
+        if (FleaTarget.hasChrome(svc)) i.setPackage(FleaTarget.CHROME)
+        svc.startActivity(i)
+        CollectState.log("URL $u")
+        true
+    } catch (t: Throwable) {
+        CollectState.log("URL を開けず $u ${t.javaClass.simpleName}: ${t.message ?: ""}")
+        false
+    }
+
+    /**
+     * v1.2.17 お店のサイトを順番に全部集める（メイン画面の「他サイト」→「順番に全部」）。
+     * 1サイトずつ Chrome で開いて集め、次のサイトの前は10〜30秒あける。
+     * 「裏文字に商品名なし」のサイトは飛ばして次へ。エラー・確認画面・止めるで全体を止める（やり直さない）
+     */
+    fun startMulti(svc: ScrollService, sites: List<Site>, word: String) {
+        if (running || CaptureState.isActive) return
+        running = true
+        stopReq = false
+        waitingSold = false
+        FleaTarget.endViewing(svc)
+        CollectState.begin("${sites.size}サイト", word)
+        exTotal.clear()
+        CollectState.log("開始 ${sites.size}サイト順番に $word（${sites.joinToString("・") { it.label }}）")
+        svc.showCollectOverlay { stopReq = true }
+        Thread({
+            var label = ""
+            try {
+                var done = true
+                for ((i, site) in sites.withIndex()) {
+                    if (stopReq) { label = reasonLabel("止める"); done = false; break }
+                    if (i > 0) {
+                        val w = rl(10_000, 30_000)
+                        CollectState.log("次のサイトまで${w / 1000}秒")
+                        sleepUnlessStopped(w)
+                        if (stopReq) { label = reasonLabel("止める"); done = false; break }
+                    }
+                    val url = ShopSites.url(site, word) ?: continue
+                    CollectState.log("サイト ${site.label} 開始")
+                    if (!openInChrome(svc, url)) continue
+                    sleepUnlessStopped(rl(4_500, 7_500))
+                    val front = svc.frontPackage()
+                    CollectState.log("アプリ ${front ?: "不明"} ${svc.appLabel(front)}")
+                    val c = Ctx(site, false, word, url)
+                    ctx = c
+                    val r = runShopSite(svc, c)
+                    CollectState.log("サイト ${site.label} 終わり ${reasonLabel(r)}")
+                    if (r == "止める" || r.startsWith("エラー") || r.startsWith("確認画面")) { label = "${site.label}で止まった：${reasonLabel(r)}"; done = false; break }
+                    stopReq = false
+                }
+                if (done) label = "${sites.size}サイト終わり"
+            } catch (t: Throwable) {
+                val text = try { App.fullText(t, "収集中にエラーが起きました") } catch (_: Throwable) { t.toString() }
+                label = "エラー: ${t.javaClass.simpleName}: ${t.message ?: ""}"
+                try { CollectState.errorText = text; CollectState.log("エラー\n$text") } catch (_: Throwable) {}
+            } finally {
+                running = false
+                finishUp(svc, label)
+                try { svc.removeOverlay() } catch (_: Throwable) {}
+                svc.bringAppToFront()
+            }
+        }, "collector").start()
+    }
+
     // ---------- v1.2.16 たまに商品を1つ開いて少し見て戻る ----------
     private var forwardSincePeek = 0
     private var needPeek = 0
@@ -503,9 +626,10 @@ object Collector {
         val list = svc.clickables()
         val cards = list.filter { k ->
             val all = CollectParser.clean(k.all)
-            k.visible && k.right - k.left > w * 0.15 && k.bottom - k.top > h * 0.06 &&
+            // v1.2.17 お店のサイトは商品名だけのリンクも開く（値段がリンクの外にある）
+            k.visible && k.right - k.left > w * (if (c.site.shop) 0.10 else 0.15) && k.bottom - k.top > h * (if (c.site.shop) 0.02 else 0.06) &&
                 k.top > h * 0.12 && k.bottom < h * 0.92 &&
-                PRICE_IN.containsMatchIn(all) && !PEEK_NG.containsMatchIn(all) &&
+                (c.site.shop || PRICE_IN.containsMatchIn(all)) && !PEEK_NG.containsMatchIn(all) &&
                 names.any { it in all } && !(lastPeekName.isNotEmpty() && lastPeekName in all)
         }
         if (cards.isEmpty()) { CollectState.log("商品を開く 開ける商品なし"); return null }
@@ -603,6 +727,25 @@ object Collector {
             var preferred = 0
             val t0 = System.currentTimeMillis()
             var rr = svc.readNodes(READ_MAX_NODES)
+            // v1.2.17 お店のサイト：最初の画面の裏の文字をログに出し、商品名と値段の組が取れなければそのサイトは止める
+            if (site.shop && stage != Stage.SOLD_MARKED) {
+                var pr0 = CollectParser.parse(rr.nodes, site, closed)
+                var tries = 0
+                while (pr0.items.isEmpty() && tries < 3 && !stopReq && blockedText(rr.nodes) == null) {
+                    sleepUnlessStopped(2000)
+                    rr = svc.readNodes(READ_MAX_NODES)
+                    pr0 = CollectParser.parse(rr.nodes, site, closed)
+                    tries++
+                }
+                logFirstScreen(site, rr)
+                if (stopReq) { reason = "止める"; return@run }
+                if (pr0.items.isEmpty() && blockedText(rr.nodes) == null) {
+                    CollectState.log("${site.label} 裏文字に商品名なし")
+                    reason = "裏文字に商品名なし"
+                    return@run
+                }
+                if (pr0.items.none { it.id.isNotEmpty() }) CollectState.log("${site.label} 商品IDなし")
+            }
             while (true) {
                 if (stopReq) { reason = "止める"; break }
                 round++
@@ -618,9 +761,11 @@ object Collector {
                 for ((k, list) in cur) {
                     val extra = list.size - (prev[k] ?: 0)
                     if (extra <= 0) continue
+                    // v1.2.17 ハードオフの2回目は販売終了の印のある物だけ（販売中は1回目で取ってある）
+                    if (stage == Stage.SOLD_MARKED && list.none { "売り切れ" in it.mark }) continue
                     if (seen.add(k)) {
                         val it = list.first()
-                        CollectState.add(it.name, it.price, markFor(stage, it.mark), it.site)
+                        CollectState.add(it.name, it.price, markFor(stage, it.mark), it.site.ifEmpty { site.label }, it.cond, it.high, it.stock, it.id)
                         nNew++
                         nDup += extra - 1
                     } else {
@@ -640,6 +785,8 @@ object Collector {
                 }
                 if (exNow.isNotEmpty()) CollectState.log("除外内訳 " + exNow.entries.joinToString(" ") { "${it.key}${it.value}" })
                 CollectState.dup += nDup
+                CollectState.addSiteDup(site.label, nDup)
+                CollectState.addSiteEx(site.label, nEx)
                 CollectState.excluded = excludedKeys.size
                 pr.notes.forEach { if (notes.add(it)) CollectState.log("件数 $it") }
                 val marks = pr.items.map { markFor(stage, it.mark) }
@@ -672,6 +819,12 @@ object Collector {
                 pr.soldMissed.take(3).forEach { CollectState.log("売り切れ漏れ ${it.take(160)}") }
                 svc.setCollectCount(CollectState.count())
 
+                // v1.2.17 ハードオフの2回目：販売終了の表示が無ければ売り切れは集めない
+                if (round == 1 && stage == Stage.SOLD_MARKED && pr.soldShown == 0) {
+                    CollectState.log("${site.label} 売り切れ表示なし")
+                    reason = "最後(売り切れ表示なし)"
+                    return@run
+                }
                 if (nNew > 0) { noNew = 0; newSincePage += nNew; recover = 0 }
                 else if (recover > 0) recover--
                 else noNew++
@@ -743,7 +896,23 @@ object Collector {
                 // 次のページへ（前のページで1件も増えなかった時は進まない）
                 if (site.paged && page < MAX_PAGES && !(page > 1 && newSincePage == 0)) {
                     val next = findNext(rr.nodes)
-                    if (next == null) CollectState.log("次のページ なし")
+                    val pageUrl = if (next == null) ShopSites.pageUrl(site, c.curUrl, page + 1) else null
+                    if (next == null && pageUrl != null) {
+                        // v1.2.17 「次へ」が見つからないお店のサイトは、ページ番号の付いた URL を同じ Chrome で開く
+                        pace.beforeNextPage()
+                        if (stopReq) { reason = "止める"; break }
+                        if (openInChrome(svc, pageUrl)) {
+                            page++
+                            CollectState.log("次のページ $page URL $pageUrl")
+                            newSincePage = 0
+                            noNew = 0
+                            prev = HashMap()
+                            sleepUnlessStopped(WAIT_AFTER_PAGE_MS + rl(500, 2500))
+                            rr = svc.readNodes(READ_MAX_NODES)
+                            continue
+                        }
+                        CollectState.log("次のページ URL を開けず")
+                    } else if (next == null) CollectState.log("次のページ なし")
                     else if (pace.beforeNextPage().let { !stopReq } && svc.clickNode(next)) {
                         page++
                         CollectState.log("次のページ $page「${next.text}」 ${svc.lastTapDesc}")
@@ -772,6 +941,8 @@ object Collector {
             Stage.SOLD -> if (auc) "売り切れ・オークション" else "売り切れ"
             Stage.ON_SALE -> if ("売り切れ" in base) base else if (auc) "販売中・オークション" else "販売中"
             Stage.ONE -> base
+            Stage.SHOP -> if ("売り切れ" in base) "売り切れ" else "販売中"
+            Stage.SOLD_MARKED -> "売り切れ"
         }
     }
 

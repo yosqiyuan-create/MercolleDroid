@@ -25,12 +25,21 @@ class RNode(
 )
 
 enum class Site(val label: String) {
-    MERCARI("メルカリ"), YFLEA("ヤフーフリマ"), RAKUMA("ラクマ"), YAUCTION("ヤフオク"), OTHER("その他");
+    MERCARI("メルカリ"), YFLEA("ヤフーフリマ"), RAKUMA("ラクマ"), YAUCTION("ヤフオク"),
+    // v1.2.17 お店のサイト（Chrome の Web 版）。販売中と売り切れ（品切れ・在庫なし）が1つの一覧に混ざる
+    SURUGAYA("駿河屋"), BOOKOFF("ブックオフ"), HARDOFF("ハードオフ"), NETOFF("ネットオフ"),
+    IOSYS("イオシス"), SOFMAP("ソフマップ中古"), GEO("ゲオモバイル"),
+    OTHER("その他");
 
-    /** 「次のページ」を押して続けるサイト */
-    val paged: Boolean get() = this == YFLEA || this == RAKUMA || this == YAUCTION
+    /** v1.2.17 お店のサイト（読み方が違う） */
+    val shop: Boolean get() = this in SHOPS
+
+    /** 「次のページ」を押して続けるサイト（ソフマップはスクロールで続きが出る） */
+    val paged: Boolean get() = this == YFLEA || this == RAKUMA || this == YAUCTION || (shop && this != SOFMAP)
 
     companion object {
+        val SHOPS = listOf(SURUGAYA, BOOKOFF, HARDOFF, NETOFF, IOSYS, SOFMAP, GEO)
+
         fun of(url: String?, pkg: String?): Site {
             val u = (url ?: "").lowercase()
             return when {
@@ -38,6 +47,13 @@ enum class Site(val label: String) {
                 "paypayfleamarket" in u -> YFLEA
                 "fril.jp" in u || "rakuma" in u -> RAKUMA
                 "auctions.yahoo.co.jp" in u -> YAUCTION
+                "suruga-ya.jp" in u -> SURUGAYA
+                "bookoff.co.jp" in u -> BOOKOFF
+                "hardoff.co.jp" in u -> HARDOFF
+                "netoff.co.jp" in u -> NETOFF
+                "iosys.co.jp" in u -> IOSYS
+                "sofmap.com" in u -> SOFMAP
+                "geo-online.co.jp" in u -> GEO
                 pkg == "com.kouzoh.mercari" -> MERCARI
                 pkg == "jp.co.yahoo.android.paypayfleamarket" -> YFLEA
                 pkg == "jp.co.fablic.fril" -> RAKUMA
@@ -49,7 +65,9 @@ enum class Site(val label: String) {
 }
 
 /** site：空＝開いたサイトのまま。ヤフオク落札相場のヤフーフリマ分は「ヤフオク(ヤフーフリマ)」 */
-class Item(val name: String, val price: Int, val mark: String, val site: String = "") {
+/** v1.2.17 cond＝区分（新品・中古・状態ランク等）、high＝値段が範囲の時の高い方、stock＝在庫数、id＝商品ID（お店のサイトだけ） */
+class Item(val name: String, val price: Int, val mark: String, val site: String = "",
+           val cond: String = "", val high: Int = 0, val stock: String = "", val id: String = "") {
     val key: String get() = norm(name) + "\t" + price
 }
 
@@ -78,7 +96,7 @@ fun norm(s: String): String =
 object CollectParser {
 
     private val PRICE = Regex("(現在\\s*)?[¥￥]\\s?([0-9][0-9,]*)|(現在\\s*)?([0-9][0-9,]*)\\s?円(\\s*[〜～~])?")
-    private val COUNT_NOTE = Regex("約?\\s?[0-9][0-9,]*\\s?件中|[0-9][0-9,]*\\s?件(の|が)?(検索結果|見つかりました|ヒット)")
+    internal val COUNT_NOTE = Regex("約?\\s?[0-9][0-9,]*\\s?件中|[0-9][0-9,]*\\s?件(の|が)?(検索結果|見つかりました|ヒット)")
     private val SUMMARY = Regex("落札相場|(最安|平均|最高)(値|価格|落札価格)?\\s*[:：]?\\s*[¥￥]?\\s?[0-9]|^(最安|平均|最高)(値|価格)?$")
     private val YFLEA_IN_AUCTION = Regex("ヤフーフリマ|PayPayフリマ|Yahoo!フリマ")
     private val SOLD = Regex("売り切れ|売切|SOLD|[Ss]old")
@@ -94,13 +112,13 @@ object CollectParser {
     private val CUT_TAIL = Regex("\\s*(いいね！?|最大[0-9]+%|[0-9]+\\s?[%％]\\s?対象|[0-9]*\\s?カウントダウン|ボーナス対象|送料|PayPay|ポイント|残り|入札).*$")
 
     /** v1.2.8 広告・案内（商品ではない） */
-    private val AD = Regex("(^|\\s|\\|)(PR|広告|スポンサー|Sponsored|AD)(\\s|\\||$)")
-    private val BANNER = Regex("アプリをダウンロード|アプリで開く|アプリで見る|アプリなら|アプリをインストール|インストールする|ダウンロードする")
+    internal val AD = Regex("(^|\\s|\\|)(PR|広告|スポンサー|Sponsored|AD)(\\s|\\||$)")
+    internal val BANNER = Regex("アプリをダウンロード|アプリで開く|アプリで見る|アプリなら|アプリをインストール|インストールする|ダウンロードする")
     /** ヤフーフリマの中のヤフオクの差し込み（入札中の値段で、売れた値段ではない） */
     private val AUCTION_IN_FLEA = Regex("ヤフオク|Yahoo!オークション|オークション|入札|残り\\s?[0-9]+\\s?(日|時間|分)")
     /** おすすめ等、検索結果ではない商品の列の見出し。この後の商品カードは次の検索結果の見出しまで除外 */
-    private val RECO_HEAD = Regex("^((あなたへの|こちらも|その他の|ほかの)?おすすめ(の)?(商品|アイテム)?|最近(見た|チェックした|閲覧した)(商品|アイテム)?|閲覧履歴|この商品を見た人.*|この商品をチェックした人.*|関連(する)?(商品|アイテム)|人気の(商品|アイテム).*|PR商品|注目の(商品|アイテム).*|ピックアップ.*)$")
-    private val RESULT_HEAD = Regex("検索結果|件中|並び替え|並べ替え|絞り込み|おすすめ順|新着順|新しい順|安い順|高い順|次のページ|次へ")
+    internal val RECO_HEAD = Regex("^((あなたへの|こちらも|その他の|ほかの)?おすすめ(の)?(商品|アイテム)?|最近(見た|チェックした|閲覧した)(商品|アイテム)?|閲覧履歴|この商品を見た人.*|この商品をチェックした人.*|関連(する)?(商品|アイテム)|人気の(商品|アイテム).*|PR商品|注目の(商品|アイテム).*|ピックアップ.*)$")
+    internal val RESULT_HEAD = Regex("検索結果|件中|並び替え|並べ替え|絞り込み|おすすめ順|新着順|新しい順|安い順|高い順|次のページ|次へ")
 
     fun price(s: String): Int? = s.replace(",", "").toIntOrNull()
 
@@ -117,6 +135,7 @@ object CollectParser {
         raw.replace(INVISIBLE, "").replace(ODD_SPACE, " ").replace(DISCOUNT, " ").replace(Regex(" {2,}"), " ").trim()
 
     fun parse(nodes: List<RNode>, site: Site, closed: Boolean): ParsedRead {
+        if (site.shop) return ShopParser.parse(nodes, site)
         val items = ArrayList<Item>()
         val excluded = ArrayList<String>()
         val notes = LinkedHashSet<String>()
