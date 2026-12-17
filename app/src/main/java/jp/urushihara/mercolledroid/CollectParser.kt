@@ -22,6 +22,8 @@ class RNode(
     val window: Int,
     /** 元の部品（押す時に使う。パソコンの確認では null） */
     val ref: Any? = null,
+    /** v1.2.20 一番近いリンクの行き先（Chrome の Web 版だけ。無ければ空） */
+    val url: String = "",
 )
 
 enum class Site(val label: String) {
@@ -37,7 +39,7 @@ enum class Site(val label: String) {
     val shop: Boolean get() = this in SHOPS
 
     /** 「次のページ」を押して続けるサイト（ソフマップはスクロールで続きが出る） */
-    val paged: Boolean get() = this == YFLEA || this == RAKUMA || this == YAUCTION || (shop && this != SOFMAP)
+    val paged: Boolean get() = this == MERCARI || this == YFLEA || this == RAKUMA || this == YAUCTION || (shop && this != SOFMAP)
 
     companion object {
         val SHOPS = listOf(SURUGAYA, BOOKOFF, HARDOFF, NETOFF, IOSYS, SOFMAP, GEO, EBAY)
@@ -72,9 +74,14 @@ enum class Site(val label: String) {
 class Item(val name: String, val price: Int, val mark: String, val site: String = "",
            val cond: String = "", val high: Int = 0, val stock: String = "", val id: String = "",
            /** v1.2.19 eBay：通貨（USD・JPY 等）、元の通貨のままの金額（"123.45"）、送料（"+$20.00"・"Free"）、売れた日（yyyy-MM-dd） */
-           val currency: String = "", val amount: String = "", val ship: String = "", val soldDate: String = "") {
-    /** 同じ物の目印。eBay は 商品ID（無ければ商品名＋金額）＋売れた日（同じ日の同じ物は増やさない、日が違えば残す） */
-    val key: String get() = if (currency.isNotEmpty()) (if (id.isNotEmpty()) "id:$id" else norm(name) + "\t" + amount) + "\t" + soldDate
+           val currency: String = "", val amount: String = "", val ship: String = "", val soldDate: String = "",
+           /** v1.2.20 eBay：商品の所在地（「from Japan」等。無ければ空） */
+           val loc: String = "") {
+    /**
+     * 同じ物の目印。v1.2.20 eBay は商品IDだけ（売れた日が違っても同じ商品IDは同じ物）。
+     * 商品IDが読めない時だけ 商品名＋金額＋売れた日
+     */
+    val key: String get() = if (currency.isNotEmpty()) (if (id.isNotEmpty()) "id:$id" else norm(name) + "\t" + amount + "\t" + soldDate)
         else norm(name) + "\t" + price
 }
 
@@ -127,6 +134,10 @@ object CollectParser {
     internal val RECO_HEAD = Regex("^((あなたへの|こちらも|その他の|ほかの)?おすすめ(の)?(商品|アイテム)?|最近(見た|チェックした|閲覧した)(商品|アイテム)?|閲覧履歴|この商品を見た人.*|この商品をチェックした人.*|関連(する)?(商品|アイテム)|人気の(商品|アイテム).*|PR商品|注目の(商品|アイテム).*|ピックアップ.*)$")
     internal val RESULT_HEAD = Regex("検索結果|件中|並び替え|並べ替え|絞り込み|おすすめ順|新着順|新しい順|安い順|高い順|次のページ|次へ")
 
+    /** 商品の URL から商品ID（メルカリ /item/m123…・/shops/product/…、ラクマ item.fril.jp/英数字）。読めなければ URL のまま */
+    fun itemId(url: String): String =
+        Regex("/item/(m[0-9]+)|/shops/product/([A-Za-z0-9]+)|item\\.fril\\.jp/([A-Za-z0-9]+)").find(url)?.let { m -> m.groupValues.drop(1).firstOrNull { it.isNotEmpty() } } ?: url
+
     fun price(s: String): Int? = s.replace(",", "").toIntOrNull()
 
     private val INVISIBLE = Regex("[\\u00AD\\u034F\\u061C\\u115F\\u1160\\u17B4\\u17B5\\u180E\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\uFE00-\\uFE0F\\uFEFF]")
@@ -149,6 +160,7 @@ object CollectParser {
 
         // 商品カードごと（押せる部品ごと）にまとめる。押せる部品の外の文字は1つずつ
         val groups = LinkedHashMap<String, MutableList<String>>()
+        val groupUrl = HashMap<String, String>()
         var solo = 0
         for (n in nodes) {
             if (n.kind == "ヒント") continue
@@ -157,6 +169,7 @@ object CollectParser {
             COUNT_NOTE.find(t)?.let { notes += it.value.trim() }
             val g = if (n.card != 0) "c${n.card}" else "s${solo++}"
             val list = groups.getOrPut(g) { ArrayList() }
+            if (n.url.isNotEmpty() && groupUrl[g] == null) groupUrl[g] = n.url
             if (t !in list) list += t
         }
 
@@ -181,6 +194,11 @@ object CollectParser {
                 priced && inReco && g.startsWith("c") -> excluded += "reco\t" + norm(joined0)
                 priced && site == Site.YFLEA && AUCTION_IN_FLEA.containsMatchIn(joined0) -> excluded += "auction\t" + norm(joined0)
                 else -> parseGroup(strs, site, closed, items, excluded)
+            }
+            // v1.2.21 Chrome の Web 版：カードのリンクの行き先（商品の URL）を商品IDとして付ける
+            if (items.size > i0) {
+                val gu = groupUrl[g]
+                if (!gu.isNullOrEmpty()) for (k in i0 until items.size) { val x = items[k]; if (x.id.isEmpty()) items[k] = Item(x.name, x.price, x.mark, x.site, x.cond, x.high, x.stock, itemId(gu)) }
             }
             if (g.startsWith("c")) {
                 val joined = strs.joinToString(" ")

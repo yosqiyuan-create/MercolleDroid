@@ -20,14 +20,15 @@ object ShopSites {
         Site.SOFMAP -> "https://www.sofmap.com/search_result_sp.aspx?keyword=${sjis(word)}&order_by=&dispcnt="
         Site.GEO -> sjis(word).let { "https://ec.geo-online.co.jp/shop/goods/search.aspx?search=x&keyword0=$it&search=x&submit1=%91%97%90M&keyword=$it" }
         // v1.2.19 eBay：売れた物だけ（LH_Sold・LH_Complete）、日本にある物（LH_LocatedIn＋_salic=104）
-        Site.EBAY -> "https://www.ebay.com/sch/i.html?_nkw=${utf8(word)}&LH_Sold=1&LH_Complete=1&LH_LocatedIn=1&_salic=104"
+        // v1.2.20 漆原さん指定の形＋終わった日の新しい順（_sop=13）。前回分に着いたら止める
+        Site.EBAY -> "https://www.ebay.com/sch/i.html?_nkw=${utf8(word)}&LH_Sold=1&LH_Complete=1&_sop=13&LH_LocatedIn=1&_salic=104"
         else -> null
     }
 
     /** eBay：同じ検索の販売中（Sold・Complete を外す） */
     fun ebayActiveUrl(url: String?): String? {
         if (url == null || "ebay." !in url) return null
-        return url.replace(Regex("&LH_(Sold|Complete)=1"), "")
+        return url.replace(Regex("&LH_(Sold|Complete)=1|&_sop=13"), "")
     }
 
     /** ハードオフ：販売終了も出る検索（exso を外す） */

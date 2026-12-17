@@ -961,10 +961,15 @@ class ScrollService : AccessibilityService() {
         val r = android.graphics.Rect()
         roots.forEachIndexed { wi, (_, root) ->
             // (部品, 親が押せるか, 一番近い押せる部品の番号)
-            val stack = ArrayDeque<Triple<android.view.accessibility.AccessibilityNodeInfo, Boolean, Int>>()
-            stack.addLast(Triple(root, false, 0))
+            // v1.2.20 (部品, 親が押せるか, 押せる部品の番号, 一番近いリンクの行き先)
+            class Q(val n: android.view.accessibility.AccessibilityNodeInfo, val pc: Boolean, val card: Int, val url: String)
+            val stack = ArrayDeque<Q>()
+            stack.addLast(Q(root, false, 0, ""))
             while (stack.isNotEmpty() && nodes < maxNodes) {
-                val (n, parentClickable, parentCard) = stack.removeLast()
+                val q = stack.removeLast()
+                val n = q.n; val parentClickable = q.pc; val parentCard = q.card
+                // v1.2.20 Chrome はリンクの行き先を extras の AccessibilityNodeInfo.targetUrl に入れる（eBay の商品ID等に使う）
+                val url = try { n.extras?.getCharSequence("AccessibilityNodeInfo.targetUrl")?.toString() } catch (_: Throwable) { null }?.takeIf { it.isNotEmpty() } ?: q.url
                 nodes++
                 val clickable = n.isClickable
                 val card = if (clickable) ++cardNo else parentCard
@@ -982,7 +987,7 @@ class ScrollService : AccessibilityService() {
                 fun add(kind: String, v: CharSequence?) {
                     if (v == null || v.isBlank()) return
                     // 部品そのもの（押す時に使う）は「次へ」等の短い文字の時だけ持つ（v1.2.2：メモリを食わないように）
-                    out += RNode(kind, v.toString(), r.left, r.top, r.right, r.bottom, press, visible, cls, id, card, wi, if (v.length <= 16) n else null)
+                    out += RNode(kind, v.toString(), r.left, r.top, r.right, r.bottom, press, visible, cls, id, card, wi, if (v.length <= 16) n else null, url)
                 }
                 add("表示文字", n.text)
                 add("説明文", n.contentDescription)
@@ -993,7 +998,7 @@ class ScrollService : AccessibilityService() {
                 val kids = ArrayList<android.view.accessibility.AccessibilityNodeInfo>()
                 for (k in 0 until n.childCount) n.getChild(k)?.let { kids += it }
                 // 後ろから積むと先頭の子から取り出せる
-                for (k in kids.indices.reversed()) stack.addLast(Triple(kids[k], parentClickable || clickable, card))
+                for (k in kids.indices.reversed()) stack.addLast(Q(kids[k], parentClickable || clickable, card, url))
             }
         }
         return ReadResult(roots.map { it.first }, out, nodes >= maxNodes)

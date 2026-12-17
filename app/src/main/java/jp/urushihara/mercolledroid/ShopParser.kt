@@ -142,6 +142,8 @@ object ShopParser {
             val nm = if (link && t.length >= 6) CollectParser.nameOf(t)?.takeIf { it.length >= 6 && !NAV.containsMatchIn(it) && !it.contains("件") } else null
             if (nm != null) {
                 if (cur.prices.isNotEmpty()) flush()
+                // v1.2.20 商品名のリンクの行き先（Chrome）を商品のURLとして持つ（商品番号が画面に無い時）
+                if (cur.id.isEmpty() && n.url.startsWith("http")) cur.id = n.url
                 if (cur.name.isEmpty() || nm.length > cur.name.length && !cur.name.contains(nm)) {
                     cur.name = stripId(nm)
                     if (pendingCond.isNotEmpty() && cur.cond.isEmpty()) { cur.cond = pendingCond; pendingCond = "" }

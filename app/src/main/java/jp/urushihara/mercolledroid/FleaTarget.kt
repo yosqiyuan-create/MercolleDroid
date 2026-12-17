@@ -152,7 +152,9 @@ object FleaTarget {
     /** v1.2.10 ヤフーフリマの売れた商品だけの検索 URL（後ろに ?status=sold）。ヤフーフリマの検索でなければ null */
     fun soldUrl(url: String): String? = try {
         val u = Uri.parse(url)
-        if (u.host != "paypayfleamarket.yahoo.co.jp" || !(u.path ?: "").startsWith("/search")) null
+        // v1.2.21 メルカリ Web：売り切れ＝status=sold_out,trading
+        if (u.host == "jp.mercari.com" && (u.path ?: "").startsWith("/search")) mercariStatus(url, "sold_out%2Ctrading")
+        else if (u.host != "paypayfleamarket.yahoo.co.jp" || !(u.path ?: "").startsWith("/search")) null
         else {
             val b = u.buildUpon().clearQuery()
             for (k in u.queryParameterNames) if (k != "status") u.getQueryParameters(k).forEach { b.appendQueryParameter(k, it) }
@@ -160,6 +162,14 @@ object FleaTarget {
         }
     } catch (_: Throwable) {
         null
+    }
+
+    /** v1.2.21 メルカリ Web の検索 URL の status を付け替える（販売中＝on_sale） */
+    fun mercariStatus(url: String, status: String): String {
+        val u = Uri.parse(url)
+        if (u.host != "jp.mercari.com" || !(u.path ?: "").startsWith("/search")) return url
+        val base = url.substringBefore('#').replace(Regex("([?&])status=[^&]*&?"), "$1").trimEnd('&', '?')
+        return base + (if ('?' in base) "&" else "?") + "status=" + status
     }
 
     /** v1.2.5 メルカリのアプリ（入っていればメルカリの検索はアプリで開く） */
@@ -172,10 +182,8 @@ object FleaTarget {
     }
 
     /** アプリで開くフリマ（URL の場所 → よく知られたアプリ名）。v1.2.8：ヤフーフリマはアプリの裏の文字に商品名が無いので Chrome（Web）に戻した。ヤフオクは落札相場を Chrome */
-    private val APP_SITES = listOf(
-        listOf("mercari.com") to MERCARI_APP,
-        listOf("fril.jp", "rakuma.rakuten.co.jp", "item.fril.jp") to "jp.co.fablic.fril",
-    )
+    // v1.2.21 漆原さん指定：メルカリ・ラクマもアプリを使わず Chrome の Web 版（アカウントの取引停止の危険を減らす）
+    private val APP_SITES = emptyList<Pair<List<String>, String>>()
 
     private fun hostIn(host: String, list: List<String>) = list.any { host == it || host.endsWith(".$it") }
 

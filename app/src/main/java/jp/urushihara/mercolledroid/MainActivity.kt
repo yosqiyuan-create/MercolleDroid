@@ -744,7 +744,8 @@ class MainActivity : Activity() {
 
     private fun openOutside(u0: Uri) {
         // v1.2.10 ヤフーフリマは通常の検索（販売中）を開く。売り切れ（?status=sold）は収集の2回目で Collector が開く
-        val u = toClosedSearch(u0)
+        // v1.2.21 メルカリは Web 版の販売中（status=on_sale）を Chrome で開く
+        val u = toClosedSearch(u0).let { x -> if (x.host == "jp.mercari.com") Uri.parse(FleaTarget.mercariStatus(x.toString(), "on_sale")) else x }
         try {
             val i = if (u.scheme == "intent") Intent.parseUri(u.toString(), Intent.URI_INTENT_SCHEME)
             else Intent(Intent.ACTION_VIEW, u)

@@ -31,7 +31,7 @@ object Collector {
     private val BLOCKED = Regex(
         "アクセスが集中|アクセスを制限|アクセスが制限|アクセス制限|しばらく時間を(おいて|空けて|置いて)|時間をおいて再度|" +
             "ロボットではありません|ロボットでない|reCAPTCHA|画像認証|不正なアクセス|不正アクセス|Too Many Requests|403 Forbidden|Access Denied|" +
-            "エラーが発生しました|通信エラー|接続できません|ログインしてください|ログインが必要|再度ログイン|再ログイン|セッションが切れ|本人確認をお願い|利用を制限"
+            "エラーが発生しました|通信エラー|接続できません|ログインしてください|ログインが必要|パスワードを入力|パスワードをお忘れ|ログインして(続ける|ご利用)|再度ログイン|再ログイン|セッションが切れ|本人確認をお願い|利用を制限"
     )
 
     private fun blockedText(nodes: List<RNode>): String? =
@@ -117,7 +117,7 @@ object Collector {
                 val y1 = (y0 + d).coerceAtMost(0.94f)
                 val dd = y1 - y0
                 CollectState.log("上 ${(dd * 100).toInt()}% ${ms}ms")
-                svc.swipe(rf(0.25f, 0.50f), y0, y1, ms, rnd.nextDouble() < 0.6, rf(-0.04f, 0.04f), rf(-0.05f, 0.05f))
+                svc.swipe(rf(0.18f, 0.62f), y0, y1, ms, rnd.nextDouble() < 0.6, rf(-0.04f, 0.04f), rf(-0.05f, 0.05f))
                 total += dd
                 sleepUnlessStopped(rl(400, 1200))
             }
@@ -252,7 +252,8 @@ object Collector {
             if (first == Stage.ON_SALE && !reason.startsWith("エラー") && !reason.startsWith("確認画面")) {
                 stopReq = false
                 CollectState.log("切り替え 売り切れへ")
-                val ok = if (c.site == Site.YFLEA) openSoldUrl(svc, c) else autoSwitchSold(svc, c)
+                // v1.2.21 メルカリ Web は売り切れの URL（status=sold_out,trading）を開く。ラクマ Web は絞り込みで売り切れを選ぶ
+                val ok = if (c.site == Site.YFLEA || c.site == Site.MERCARI) openSoldUrl(svc, c) else autoSwitchSold(svc, c)
                 if (ok) reason = runPhase(svc, c, Stage.SOLD)
                 else {
                     waiting = true
@@ -467,7 +468,7 @@ object Collector {
         var x: Float; var y0: Float; var y1: Float; var ms: Long
         var tries = 0
         do {
-            x = rf(0.25f, 0.50f); y0 = rf(y0a, y0b); y1 = rf(y1a, y1b); ms = rl(msA, msB)
+            x = rf(0.18f, 0.62f); y0 = rf(y0a, y0b); y1 = rf(y1a, y1b); ms = rl(msA, msB)
             tries++
         } while (tries < 10 && kotlin.math.abs(x - lastSwipe[0]) < 0.02f && kotlin.math.abs(y0 - lastSwipe[1]) < 0.02f && kotlin.math.abs(y1 - lastSwipe[2]) < 0.02f)
         lastSwipe = floatArrayOf(x, y0, y1, ms.toFloat())
@@ -485,7 +486,7 @@ object Collector {
         val list = rr.nodes.filter { it.kind != "ヒント" && it.text.isNotBlank() }
         CollectState.log("${site.label} 最初の画面の裏の文字 ${list.size}個${if (list.size > 400) "（先頭400個）" else ""}")
         list.take(400).forEachIndexed { i, n ->
-            CollectState.log("裏 ${i + 1} ${n.kind} ${n.press}${if (n.card != 0) " c" + n.card else ""}${if (n.visible) "" else " 見えない"} ${CollectParser.clean(n.text).take(120)}")
+            CollectState.log("裏 ${i + 1} ${n.kind} ${n.press}${if (n.card != 0) " c" + n.card else ""}${if (n.visible) "" else " 見えない"} ${CollectParser.clean(n.text).take(120)}${if (n.url.isNotEmpty()) " → " + n.url.take(100) else ""}")
         }
     }
 
@@ -514,8 +515,10 @@ object Collector {
      * 売れた物で「裏文字に商品名なし」なら販売中も集めない
      */
     private fun runEbay(svc: ScrollService, c: Ctx): String {
+        ebayKnown = loadEbayKnown(svc)
+        CollectState.log("eBay 前に集めた売れた物 ${ebayKnown.size}件（商品IDで重複を除く）")
         val r = runPhase(svc, c, Stage.SOLD)
-        if (r.startsWith("エラー") || r.startsWith("確認画面") || r == "止める" || r == "裏文字に商品名なし") return r
+        if (r.startsWith("エラー") || r.startsWith("確認画面") || r == "止める" || r == "裏文字に商品名なし" || r == "日本に絞れず") return r
         val u = ShopSites.ebayActiveUrl(c.curUrl) ?: return r
         stopReq = false
         CollectState.log("切り替え 販売中へ")
@@ -525,6 +528,24 @@ object Collector {
         c.curUrl = u
         sleepUnlessStopped(SWITCH_WAIT_MS + rl(0, 2500))
         return runPhase(svc, c, Stage.ON_SALE)
+    }
+
+    // v1.2.20 eBay の売れた物の商品ID（前の収集の分。アプリの中の files/ebay/sold_ids.txt。消さない）
+    @Volatile private var ebayKnown: Set<String> = emptySet()
+    private const val KNOWN_STOP = 8
+    private val JAPAN = Regex("Japan|日本", RegexOption.IGNORE_CASE)
+    private val JP_FILTER = Regex("Located in:? ?Japan|Item [Ll]ocation:? ?Japan|Japan only|所在地[:：]? ?日本|日本(から|のみ|国内)", RegexOption.IGNORE_CASE)
+    private val countedForeign = HashSet<String>()
+
+    private fun ebayFile(c: Context) = File(File(c.filesDir, "ebay").apply { mkdirs() }, "sold_ids.txt")
+
+    private fun loadEbayKnown(c: Context): Set<String> = try {
+        countedForeign.clear()
+        ebayFile(c).takeIf { it.exists() }?.readLines()?.filter { it.isNotBlank() }?.toHashSet() ?: HashSet()
+    } catch (_: Throwable) { HashSet() }
+
+    private fun ebayRemember(c: Context, key: String) {
+        try { ebayFile(c).appendText(key.replace('\n', ' ') + "\n") } catch (_: Throwable) {}
     }
 
     private fun today(): String = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
@@ -565,6 +586,8 @@ object Collector {
     // ---------- v1.2.16 たまに商品を1つ開いて少し見て戻る ----------
     private var forwardSincePeek = 0
     private var needPeek = 0
+    private var peekBefore: Set<String> = emptySet()
+    @Volatile private var peekRestored = true
     private var lastPeekName = ""
     private var lastPeekWait = 0L
     /** 商品カードの中でも押さない物（念のため） */
@@ -582,11 +605,13 @@ object Collector {
      * 戻り値：null＝開かなかった、""＝開いて戻った、それ以外＝止める理由
      */
     private fun maybePeek(svc: ScrollService, c: Ctx, pr: ParsedRead): String? {
-        if (needPeek == 0) needPeek = rl(5, 16).toInt()
+        // v1.2.22 人が気になった物を見るぐらいの回数（下へ8〜25回進んだ頃に、半分くらいの確率で）
+        if (needPeek == 0) needPeek = rl(8, 25).toInt()
         if (forwardSincePeek < needPeek) return null
-        if (rnd.nextDouble() < 0.35) return null  // 回数が来ても開かない時もある
+        if (rnd.nextDouble() < 0.5) return null  // 回数が来ても開かない時もある
         forwardSincePeek = 0
-        needPeek = rl(5, 16).toInt()
+        needPeek = rl(8, 25).toInt()
+        peekBefore = pr.items.map { it.key }.toSet()
         val (w, h) = svc.screenSize()
         val names = pr.items.map { CollectParser.clean(it.name).take(8) }.filter { it.length >= 4 }.distinct()
         if (names.isEmpty()) return null
@@ -632,7 +657,12 @@ object Collector {
         // 見る時間：数秒〜数十秒、毎回違う（前回と2秒以上ずらす）
         var look: Long
         var t = 0
-        do { look = if (rnd.nextDouble() < 0.6) rl(3_000, 15_000) else rl(15_000, 45_000); t++ } while (t < 10 && kotlin.math.abs(look - lastPeekWait) < 2000)
+        // v1.2.22 短く見る時・少し見る時・2〜3分考える時を混ぜる（毎回違う時間、前回と2秒以上ずらす）
+        do {
+            val r = rnd.nextDouble()
+            look = when { r < 0.40 -> rl(4_000, 20_000); r < 0.70 -> rl(20_000, 75_000); else -> rl(120_000, 180_000) }
+            t++
+        } while (t < 10 && kotlin.math.abs(look - lastPeekWait) < 2000)
         lastPeekWait = look
         val end = System.currentTimeMillis() + look
         // 見ている間、時々ゆっくり下へなぞって写真の下や説明を読む・少し上へ戻る（押さない）
@@ -658,6 +688,10 @@ object Collector {
             for (q in 0 until 12) {
                 sleepUnlessStopped(500)
                 if (peekCount(svc, c) >= 1) {
+                    // v1.2.22 開く前に見えていた商品がまた見えていれば、元の場所に戻れている
+                    val nowKeys = CollectParser.parse(svc.readNodes(READ_MAX_NODES).nodes, c.site, c.closed).items.map { it.key }.toSet()
+                    peekRestored = nowKeys.any { it in peekBefore }
+                    if (!peekRestored) CollectState.log("商品から戻った位置が開く前と違う（集めた所まで下へ進んで続ける）")
                     CollectState.log("商品を開いた 見た${look / 1000}秒「$kName」 $tap${if (moves.isEmpty()) "" else " 商品ページで " + moves.joinToString("、")}${if (attempt > 0) " (戻る2回)" else ""}")
                     sleepUnlessStopped(rl(600, 2000))
                     return ""
@@ -691,11 +725,15 @@ object Collector {
             var everMoved = false
             // v1.2.14 上へ戻った後、新しい商品が出る所まで下へ進む間は「新規なし」に数えない回数
             var recover = 0
+            // v1.2.20 eBay の売れた物：前の収集で集めた商品が続けて出た数（KNOWN_STOP 件で「前回分に到達」）
+            var knownRun = 0
+            var reachedPrev = false
             var preferred = 0
             val t0 = System.currentTimeMillis()
             var rr = svc.readNodes(READ_MAX_NODES)
             // v1.2.17 お店のサイト：最初の画面の裏の文字をログに出し、商品名と値段の組が取れなければそのサイトは止める
-            if (site.shop && stage != Stage.SOLD_MARKED) {
+            // v1.2.21 メルカリ・ラクマ（Web）も同じ
+            if ((site.shop || site == Site.MERCARI || site == Site.RAKUMA) && stage != Stage.SOLD_MARKED) {
                 var pr0 = CollectParser.parse(rr.nodes, site, closed)
                 var tries = 0
                 while (pr0.items.isEmpty() && tries < 3 && !stopReq && blockedText(rr.nodes) == null) {
@@ -714,6 +752,21 @@ object Collector {
                 if (pr0.items.none { it.id.isNotEmpty() }) CollectState.log("${site.label} 商品IDなし")
                 if (site == Site.EBAY && stage == Stage.SOLD && pr0.items.none { it.soldDate.isNotEmpty() })
                     CollectState.log("eBay 売れた日なし（集めた日時で代用）")
+                // v1.2.20 eBay：日本から出品された物に絞れているか確かめる。確かめられなければ止める（世界中の物を日本分にしない）
+                if (site == Site.EBAY) {
+                    val withLoc = pr0.items.filter { it.loc.isNotEmpty() }
+                    val jpLoc = withLoc.count { JAPAN.containsMatchIn(it.loc) }
+                    val filterText = rr.nodes.map { CollectParser.clean(it.text) }.firstOrNull { it.length <= 80 && JP_FILTER.containsMatchIn(it) }
+                    CollectState.log("eBay 所在地 表示あり${withLoc.size}件（日本$jpLoc 他${withLoc.size - jpLoc}） / 取出${pr0.items.size}件 / 日本の絞り込み表示 ${filterText?.let { "「$it」" } ?: "なし"}")
+                    withLoc.map { it.loc }.distinct().take(5).forEach { CollectState.log("eBay 所在地の例 $it") }
+                    val ok = (withLoc.size * 2 >= pr0.items.size && jpLoc * 2 >= withLoc.size) || filterText != null
+                    if (!ok) {
+                        CollectState.log("eBay 日本に絞れているか確かめられないので止めた（商品の所在地の表示も、日本に絞った表示も裏の文字に無い）")
+                        reason = "日本に絞れず"
+                        return@run
+                    }
+                    CollectState.log("eBay 日本に絞れている（${if (withLoc.size * 2 >= pr0.items.size && jpLoc * 2 >= withLoc.size) "商品の所在地" else "絞り込みの表示"}で確認。所在地が日本以外と出た物は除外）")
+                }
             }
             while (true) {
                 if (stopReq) { reason = "止める"; break }
@@ -732,9 +785,23 @@ object Collector {
                     if (extra <= 0) continue
                     // v1.2.17 ハードオフの2回目は販売終了の印のある物だけ（販売中は1回目で取ってある）
                     if (stage == Stage.SOLD_MARKED && list.none { "売り切れ" in it.mark }) continue
+                    if (site == Site.EBAY) {
+                        val e = list.first()
+                        // v1.2.20 所在地が日本以外と出ている物は日本分にしない（除外）
+                        if (e.loc.isNotEmpty() && !JAPAN.containsMatchIn(e.loc)) { excludedKeys.add("foreign\t$k"); continue }
+                        // v1.2.20 売れた物は商品IDで前の収集とも重複を除く。続けて出たら前回分に到達
+                        if (stage == Stage.SOLD && k in ebayKnown) {
+                            if (seen.add(k)) { knownRun++; nDup += extra } else nDup += extra
+                            if (knownRun >= KNOWN_STOP) reachedPrev = true
+                            continue
+                        }
+                        if (stage == Stage.SOLD && k !in seen) knownRun = 0
+                    }
                     if (seen.add(k)) {
                         val it = list.first()
-                        CollectState.add(it.name, it.price, markFor(stage, it.mark), it.site.ifEmpty { site.label }, it.cond, it.high, it.stock, it.id,
+                        val mk = markFor(stage, it.mark).let { m -> if ("ベストオファー" in it.mark && "ベストオファー" !in m) "$m・ベストオファー" else m }
+                        if (site == Site.EBAY && stage == Stage.SOLD) ebayRemember(svc, k)
+                        CollectState.add(it.name, it.price, mk, it.site.ifEmpty { site.label }, it.cond, it.high, it.stock, it.id,
                             it.currency, it.amount, it.ship,
                             // v1.2.19 eBay の売れた物で売れた日が読めない時は、集めた日で代用
                             it.soldDate.ifEmpty { if (site == Site.EBAY && stage == Stage.SOLD) today() else "" })
@@ -747,6 +814,13 @@ object Collector {
                 prev = HashMap(cur.mapValues { it.value.size })
                 var nEx = 0
                 val exNow = LinkedHashMap<String, Int>()
+                // v1.2.20 eBay で所在地が日本以外の物（上で excludedKeys に入れた物）も除外に数える
+                (excludedKeys.filter { it.startsWith("foreign\t") } - countedForeign).forEach {
+                    countedForeign += it
+                    nEx++
+                    exNow["海外の所在地"] = (exNow["海外の所在地"] ?: 0) + 1
+                    exTotal["海外の所在地"] = (exTotal["海外の所在地"] ?: 0) + 1
+                }
                 pr.excluded.forEach {
                     if (excludedKeys.add(it)) {
                         nEx++
@@ -791,6 +865,11 @@ object Collector {
                 pr.soldMissed.take(3).forEach { CollectState.log("売り切れ漏れ ${it.take(160)}") }
                 svc.setCollectCount(CollectState.count())
 
+                if (reachedPrev) {
+                    CollectState.log("前回分に到達（前に集めた商品が${KNOWN_STOP}件続いた。ここから先は前回までに集めた分）")
+                    reason = "前回分に到達"
+                    return@run
+                }
                 // v1.2.17 ハードオフの2回目：販売終了の表示が無ければ売り切れは集めない
                 if (round == 1 && stage == Stage.SOLD_MARKED && pr.soldShown == 0) {
                     CollectState.log("${site.label} 売り切れ表示なし")
@@ -817,7 +896,8 @@ object Collector {
                     if (pk != null && pk.isNotEmpty()) { reason = pk; return@run }
                     if (pk != null) {
                         prev = HashMap()
-                        recover = maxOf(recover, 3)
+                        // v1.2.22 元の場所に戻れていれば少しだけ、ページの上に戻っていたら集めた所まで下へ進む間は「新規なし」に数えない
+                        recover = maxOf(recover, if (peekRestored) 3 else 40)
                         rr = svc.readNodes(READ_MAX_NODES)
                         continue
                     }
