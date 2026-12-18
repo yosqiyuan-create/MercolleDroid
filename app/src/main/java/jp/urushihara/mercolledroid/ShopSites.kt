@@ -26,8 +26,15 @@ object ShopSites {
     }
 
     /** v1.2.23 eBay：売れた物・日本にある物・新しい順。word が空なら分類（_sacat）だけで広く */
-    fun ebaySoldUrl(word: String, cat: String): String =
-        "https://www.ebay.com/sch/i.html?_nkw=${utf8(word)}&_sacat=$cat&LH_Sold=1&LH_Complete=1&_sop=13&LH_LocatedIn=1&_salic=104"
+    fun ebaySoldUrl(word: String, cat: String, form: Int = 0): String {
+        val f = "LH_Sold=1&LH_Complete=1&_sop=13&LH_LocatedIn=1&_salic=104&LH_PrefLoc=99&rt=nc"
+        // v1.2.25 検索ワード無しで分類だけだと eBay が分類ページ（/b/…）へ飛ばすので、検索結果ページの形を2通り試す
+        return when (form) {
+            0 -> "https://www.ebay.com/sch/$cat/i.html?_from=R40&_nkw=${utf8(word)}&_sacat=$cat&_dcat=$cat&$f"
+            else -> "https://www.ebay.com/sch/i.html?_from=R40&_nkw=${utf8(word)}&_sacat=$cat&_oaa=1&_dmd=1&$f"
+        }
+    }
+    const val EBAY_FORMS = 2
 
     /** v1.2.23 eBay の分類（一番上の分類。検索ワード無しでこれを1つずつ開く。分類の番号は eBay の物） */
     val EBAY_CATS = listOf(

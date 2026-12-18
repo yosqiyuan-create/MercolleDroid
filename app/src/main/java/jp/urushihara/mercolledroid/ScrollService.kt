@@ -555,6 +555,20 @@ class ScrollService : AccessibilityService() {
     /** 今前にいるアプリ（分からなければ null） */
     fun frontPackage(): String? = frontPkg
 
+    /** v1.2.25 Chrome のアドレス欄の文字（今開いているページの URL。読めなければ空） */
+    fun chromeUrl(): String = try {
+        freshen()
+        var found = ""
+        for (w in windows) {
+            val root = w.root ?: continue
+            if (root.packageName?.toString() != "com.android.chrome") continue
+            val l = root.findAccessibilityNodeInfosByViewId("com.android.chrome:id/url_bar")
+            val t = l.firstOrNull()?.text?.toString()
+            if (!t.isNullOrEmpty()) { found = t; break }
+        }
+        found
+    } catch (_: Throwable) { "" }
+
     /** 今前にいる画面の種類（アプリの中の画面のクラス名。分からなければ null） */
     fun frontClassName(): String? = frontClass
 

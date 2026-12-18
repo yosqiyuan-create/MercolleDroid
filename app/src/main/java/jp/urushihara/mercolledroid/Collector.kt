@@ -555,16 +555,24 @@ object Collector {
                 sleepUnlessStopped(w)
                 if (stopReq) return "止める"
             }
-            val u = ShopSites.ebaySoldUrl("", cat.first)
             c.cat = cat.second
             prepareEbayCat(svc, c, cat.first)
             CollectState.log("分類 ${i + 1}/${cats.size} ${cat.second}（${if (c.firstRun) "初回：直近24時間分（売れた日 ${c.soldEdge} 以降・販売中は New Listing）" else "前回の境目：売れた日 ${c.soldEdge} より前・販売中は前に集めた商品"}まで）")
-            if (!openInChrome(svc, u)) continue
-            sleepUnlessStopped(SWITCH_WAIT_MS + rl(500, 3500))
-            c.curUrl = u
-            last = runEbayOne(svc, c)
+            // v1.2.25 検索結果ページの形を順に試す（分類ページへ飛ばされたら次の形）
+            for (form in 0 until ShopSites.EBAY_FORMS) {
+                val u = ShopSites.ebaySoldUrl("", cat.first, form)
+                if (form > 0) { sleepUnlessStopped(rl(8_000, 20_000)); if (stopReq) return "止める" }
+                if (!openInChrome(svc, u)) break
+                sleepUnlessStopped(SWITCH_WAIT_MS + rl(500, 3500))
+                c.curUrl = u
+                last = runEbayOne(svc, c)
+                if (last != "分類ページ") break
+                CollectState.log("分類 ${cat.second} 分類ページへ飛ばされた（形${form + 1}）${if (form + 1 < ShopSites.EBAY_FORMS) "。別の形で開き直す" else ""}")
+            }
             finishEbayCat(svc, c, last)
-            if (last == "止める" || last.startsWith("エラー") || last.startsWith("確認画面") || last == "日本に絞れず") return last
+            if (last == "止める" || last.startsWith("エラー") || last.startsWith("確認画面")) return last
+            // v1.2.25 日本に絞れない・分類ページになる分類は、その分類だけ飛ばして次へ（全体は止めない。世界中の物は集めない）
+            if (last == "日本に絞れず" || last == "分類ページ") CollectState.log("分類 ${cat.second} は集めずに次の分類へ")
             stopReq = false
         }
         return "最後(全分類)"
@@ -594,7 +602,7 @@ object Collector {
     /** 分類の終わり：件数・一番古い日時・止めた理由をログに。最後まで来た時だけ境目を進める（途中で止まった時は次回また同じ境目から） */
     private fun finishEbayCat(svc: ScrollService, c: Ctx, r: String) {
         CollectState.log("分類 ${c.cat.ifEmpty { c.catId }} 終わり 売れた物${c.soldN}件 販売中${c.activeN}件 境目より古く集めなかった物${c.outside}件 一番古い売れた日 ${c.soldOldest.ifEmpty { "なし" }} 止めた理由 ${reasonLabel(r)}")
-        val ok = r.startsWith("最後") || r.startsWith("前回分") || r == "裏文字に商品名なし"
+        val ok = r.startsWith("最後") || r.startsWith("前回分")
         if (!ok) { CollectState.log("分類 ${c.cat.ifEmpty { c.catId }} 境目は進めない（途中で止まったため。次回も前回の境目まで集める）"); return }
         try {
             val all = loadCats(svc)
@@ -615,7 +623,7 @@ object Collector {
     /** eBay の1つの検索（分類）：売れた物 → 販売中 */
     private fun runEbayOne(svc: ScrollService, c: Ctx): String {
         val r = runPhase(svc, c, Stage.SOLD)
-        if (r.startsWith("エラー") || r.startsWith("確認画面") || r == "止める" || r == "裏文字に商品名なし" || r == "日本に絞れず") return r
+        if (r.startsWith("エラー") || r.startsWith("確認画面") || r == "止める" || r == "裏文字に商品名なし" || r == "日本に絞れず" || r == "分類ページ") return r
         val u = ShopSites.ebayActiveUrl(c.curUrl) ?: return r
         stopReq = false
         CollectState.log("切り替え 販売中へ")
@@ -828,6 +836,13 @@ object Collector {
             var preferred = 0
             val t0 = System.currentTimeMillis()
             var rr = svc.readNodes(READ_MAX_NODES)
+            // v1.2.25 eBay：分類ページ（/b/…）へ飛ばされていないか、アドレス欄で確かめる
+            if (site == Site.EBAY) {
+                sleepUnlessStopped(rl(800, 1600))
+                val ub = svc.chromeUrl()
+                CollectState.log("eBay 開いているページ ${ub.ifEmpty { "(アドレス欄を読めず)" }}")
+                if ("/b/" in ub || (ub.isNotEmpty() && "/sch/" !in ub)) { reason = "分類ページ"; return@run }
+            }
             // v1.2.17 お店のサイト：最初の画面の裏の文字をログに出し、商品名と値段の組が取れなければそのサイトは止める
             // v1.2.21 メルカリ・ラクマ（Web）も同じ
             if ((site.shop || site == Site.MERCARI || site == Site.RAKUMA) && stage != Stage.SOLD_MARKED) {
@@ -854,17 +869,20 @@ object Collector {
                 // v1.2.20 eBay：日本から出品された物に絞れているか確かめる。確かめられなければ止める（世界中の物を日本分にしない）
                 if (site == Site.EBAY) {
                     val withLoc = pr0.items.filter { it.loc.isNotEmpty() }
+                    val ub = svc.chromeUrl()
+                    // アドレス欄が検索結果（/sch/）で、日本の絞り込み（_salic=104 と LH_LocatedIn=1）が残っていれば日本に絞れている
+                    val urlJapan = "/sch/" in ub && "salic=104" in ub && "LH_LocatedIn=1" in ub
                     val jpLoc = withLoc.count { JAPAN.containsMatchIn(it.loc) }
                     val filterText = rr.nodes.map { CollectParser.clean(it.text) }.firstOrNull { it.length <= 80 && JP_FILTER.containsMatchIn(it) }
                     CollectState.log("eBay 所在地 表示あり${withLoc.size}件（日本$jpLoc 他${withLoc.size - jpLoc}） / 取出${pr0.items.size}件 / 日本の絞り込み表示 ${filterText?.let { "「$it」" } ?: "なし"}")
                     withLoc.map { it.loc }.distinct().take(5).forEach { CollectState.log("eBay 所在地の例 $it") }
-                    val ok = (withLoc.size * 2 >= pr0.items.size && jpLoc * 2 >= withLoc.size) || filterText != null
+                    val ok = (withLoc.size * 2 >= pr0.items.size && jpLoc * 2 >= withLoc.size) || filterText != null || urlJapan
                     if (!ok) {
-                        CollectState.log("eBay 日本に絞れているか確かめられないので止めた（商品の所在地の表示も、日本に絞った表示も裏の文字に無い）")
+                        CollectState.log("eBay 日本に絞れているか確かめられないので、この分類は集めない（商品の所在地の表示も、日本に絞った表示も裏の文字に無い）")
                         reason = "日本に絞れず"
                         return@run
                     }
-                    CollectState.log("eBay 日本に絞れている（${if (withLoc.size * 2 >= pr0.items.size && jpLoc * 2 >= withLoc.size) "商品の所在地" else "絞り込みの表示"}で確認。所在地が日本以外と出た物は除外）")
+                    CollectState.log("eBay 日本に絞れている（${if (withLoc.size * 2 >= pr0.items.size && jpLoc * 2 >= withLoc.size) "商品の所在地" else if (filterText != null) "絞り込みの表示" else "アドレス欄の日本の絞り込み"}で確認。所在地が日本以外と出た物は除外）")
                 }
             }
             while (true) {
