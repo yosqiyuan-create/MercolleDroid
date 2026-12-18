@@ -176,6 +176,18 @@ object Collector {
         /** v1.2.23 eBay：今集めている分類の名前（保存に付ける）と、1つの分類で進むページの上限 */
         var cat = ""
         var maxPages = MAX_PAGES
+        // v1.2.24 eBay の分類ごとの境目
+        var catId = ""
+        /** 売れた物：この日より前に売れた物まで来たら止める（yyyy-MM-dd） */
+        var soldEdge = ""
+        /** 販売中：前回集めた商品ID（ここまで来たら止める）。初回（空）は「New Listing」の物だけ */
+        var activeKnown: Set<String> = emptySet()
+        var firstRun = true
+        val activeNew = ArrayList<String>()
+        var soldOldest = ""
+        var soldN = 0
+        var activeN = 0
+        var outside = 0
         /** 今開いている検索の URL（ハードオフの2回目で変わる。次のページの URL を作る元） */
         var curUrl: String? = url
         val seen = HashSet<String>()
@@ -527,9 +539,13 @@ object Collector {
         ebayKnown = loadEbayKnown(svc)
         ebayScreenLogged = false
         CollectState.log("eBay 前に集めた売れた物 ${ebayKnown.size}件（商品IDで重複を除く）")
-        if (c.word.isNotBlank() && !c.word.startsWith("(eBay")) return runEbayOne(svc, c)
-        val cats = ShopSites.EBAY_CATS.shuffled(rnd)
-        CollectState.log("eBay 検索ワードなし・日本から出品・${cats.size}分類を順に（${cats.joinToString("、") { it.second }}）")
+        if (c.word.isNotBlank() && !c.word.startsWith("(eBay")) {
+            prepareEbayCat(svc, c, "word:" + c.word)
+            return runEbayOne(svc, c).also { finishEbayCat(svc, c, it) }
+        }
+        // v1.2.24 漆原さん指定：分類は狭めず全部を順番に回る
+        val cats = ShopSites.EBAY_CATS
+        CollectState.log("eBay 検索ワードなし・日本から出品・${cats.size}分類を順番に（${cats.joinToString("、") { it.second }}）")
         var last = ""
         for ((i, cat) in cats.withIndex()) {
             if (stopReq) return "止める"
@@ -541,13 +557,13 @@ object Collector {
             }
             val u = ShopSites.ebaySoldUrl("", cat.first)
             c.cat = cat.second
-            c.maxPages = rl(3, 7).toInt()
-            CollectState.log("分類 ${i + 1}/${cats.size} ${cat.second}（${c.maxPages}ページまで）")
+            prepareEbayCat(svc, c, cat.first)
+            CollectState.log("分類 ${i + 1}/${cats.size} ${cat.second}（${if (c.firstRun) "初回：直近24時間分（売れた日 ${c.soldEdge} 以降・販売中は New Listing）" else "前回の境目：売れた日 ${c.soldEdge} より前・販売中は前に集めた商品"}まで）")
             if (!openInChrome(svc, u)) continue
             sleepUnlessStopped(SWITCH_WAIT_MS + rl(500, 3500))
             c.curUrl = u
             last = runEbayOne(svc, c)
-            CollectState.log("分類 ${cat.second} 終わり ${reasonLabel(last)}")
+            finishEbayCat(svc, c, last)
             if (last == "止める" || last.startsWith("エラー") || last.startsWith("確認画面") || last == "日本に絞れず") return last
             stopReq = false
         }
@@ -555,6 +571,46 @@ object Collector {
     }
 
     @Volatile private var ebayScreenLogged = false
+
+    // v1.2.24 分類ごとの境目（files/ebay/cats.json：{分類番号: {soldEdge, oldest, lastRun}}、files/ebay/active_分類番号.txt）
+    private fun catsFile(c: Context) = File(File(c.filesDir, "ebay").apply { mkdirs() }, "cats.json")
+    private fun activeFile(c: Context, id: String) = File(File(c.filesDir, "ebay").apply { mkdirs() }, "active_" + id.replace(Regex("[^A-Za-z0-9]"), "_").take(40) + ".txt")
+    private fun loadCats(c: Context): org.json.JSONObject = try { org.json.JSONObject(catsFile(c).readText()) } catch (_: Throwable) { org.json.JSONObject() }
+
+    private fun prepareEbayCat(svc: ScrollService, c: Ctx, id: String) {
+        val st = loadCats(svc).optJSONObject(id)
+        c.catId = id
+        c.maxPages = MAX_PAGES
+        c.firstRun = st == null
+        // 初回は直近24時間（売れた日は日付だけなので、昨日と今日の日付の物）
+        c.soldEdge = st?.optString("soldEdge")?.takeIf { it.isNotEmpty() }
+            ?: SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(System.currentTimeMillis() - 24 * 3600_000L))
+        c.activeKnown = try { activeFile(svc, id).takeIf { it.exists() }?.readLines()?.filter { it.isNotBlank() }?.toHashSet() } catch (_: Throwable) { null } ?: emptySet()
+        if (!c.firstRun && c.activeKnown.isEmpty()) c.firstRun = true
+        c.activeNew.clear(); c.soldOldest = ""; c.soldN = 0; c.activeN = 0; c.outside = 0
+        if (st != null) CollectState.log("分類 ${c.cat.ifEmpty { id }} 前回 ${st.optString("lastRunText")} 一番古い売れた日 ${st.optString("oldest").ifEmpty { "なし" }}")
+    }
+
+    /** 分類の終わり：件数・一番古い日時・止めた理由をログに。最後まで来た時だけ境目を進める（途中で止まった時は次回また同じ境目から） */
+    private fun finishEbayCat(svc: ScrollService, c: Ctx, r: String) {
+        CollectState.log("分類 ${c.cat.ifEmpty { c.catId }} 終わり 売れた物${c.soldN}件 販売中${c.activeN}件 境目より古く集めなかった物${c.outside}件 一番古い売れた日 ${c.soldOldest.ifEmpty { "なし" }} 止めた理由 ${reasonLabel(r)}")
+        val ok = r.startsWith("最後") || r.startsWith("前回分") || r == "裏文字に商品名なし"
+        if (!ok) { CollectState.log("分類 ${c.cat.ifEmpty { c.catId }} 境目は進めない（途中で止まったため。次回も前回の境目まで集める）"); return }
+        try {
+            val all = loadCats(svc)
+            val runDay = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(CollectState.startedAt))
+            all.put(c.catId, org.json.JSONObject()
+                .put("soldEdge", runDay)
+                .put("oldest", c.soldOldest)
+                .put("lastRun", CollectState.startedAt)
+                .put("lastRunText", SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.JAPAN).format(Date(CollectState.startedAt))))
+            catsFile(svc).writeText(all.toString())
+            val keep = (c.activeNew + c.activeKnown).distinct().take(5000)
+            activeFile(svc, c.catId).writeText(keep.joinToString("\n") + "\n")
+        } catch (t: Throwable) {
+            CollectState.log("分類 境目の保存エラー ${t.javaClass.simpleName}: ${t.message ?: ""}")
+        }
+    }
 
     /** eBay の1つの検索（分類）：売れた物 → 販売中 */
     private fun runEbayOne(svc: ScrollService, c: Ctx): String {
@@ -832,18 +888,30 @@ object Collector {
                         val e = list.first()
                         // v1.2.20 所在地が日本以外と出ている物は日本分にしない（除外）
                         if (e.loc.isNotEmpty() && !JAPAN.containsMatchIn(e.loc)) { excludedKeys.add("foreign\t$k"); continue }
-                        // v1.2.20 売れた物は商品IDで前の収集とも重複を除く。続けて出たら前回分に到達
-                        if (stage == Stage.SOLD && k in ebayKnown) {
-                            if (seen.add(k)) { knownRun++; nDup += extra } else nDup += extra
+                        // v1.2.24 境目より古い物（売れた物＝前回の境目の日より前・前に集めた商品ID、販売中＝前に集めた商品ID・初回は New Listing でない物）は
+                        // 集めず、続けて出たら「境目に到達」で止める
+                        val old = when (stage) {
+                            Stage.SOLD -> k in ebayKnown || (e.soldDate.isNotEmpty() && c.soldEdge.isNotEmpty() && e.soldDate < c.soldEdge)
+                            Stage.ON_SALE -> if (c.firstRun) !e.newListing else k in c.activeKnown
+                            else -> false
+                        }
+                        if (old) {
+                            if (seen.add(k)) { knownRun++; c.outside++ } else nDup += extra
                             if (knownRun >= KNOWN_STOP) reachedPrev = true
                             continue
                         }
-                        if (stage == Stage.SOLD && k !in seen) knownRun = 0
+                        if (k !in seen) knownRun = 0
                     }
                     if (seen.add(k)) {
                         val it = list.first()
                         val mk = markFor(stage, it.mark).let { m -> if ("ベストオファー" in it.mark && "ベストオファー" !in m) "$m・ベストオファー" else m }
-                        if (site == Site.EBAY && stage == Stage.SOLD) ebayRemember(svc, k)
+                        if (site == Site.EBAY && stage == Stage.SOLD) {
+                            ebayRemember(svc, k)
+                            c.soldN++
+                            val d = it.soldDate.ifEmpty { today() }
+                            if (c.soldOldest.isEmpty() || d < c.soldOldest) c.soldOldest = d
+                        }
+                        if (site == Site.EBAY && stage == Stage.ON_SALE) { c.activeNew += k; c.activeN++ }
                         CollectState.add(it.name, it.price, mk, it.site.ifEmpty { site.label }, it.cond, it.high, it.stock, it.id,
                             it.currency, it.amount, it.ship,
                             // v1.2.19 eBay の売れた物で売れた日が読めない時は、集めた日で代用
@@ -910,7 +978,7 @@ object Collector {
                 svc.setCollectCount(CollectState.count())
 
                 if (reachedPrev) {
-                    CollectState.log("前回分に到達（前に集めた商品が${KNOWN_STOP}件続いた。ここから先は前回までに集めた分）")
+                    CollectState.log("前回分に到達（境目より古い物・前に集めた商品が${KNOWN_STOP}件続いた）")
                     reason = "前回分に到達"
                     return@run
                 }

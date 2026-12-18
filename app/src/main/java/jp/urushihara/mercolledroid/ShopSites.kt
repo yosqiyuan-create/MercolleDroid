@@ -43,7 +43,8 @@ object ShopSites {
     /** eBay：同じ検索の販売中（Sold・Complete を外す） */
     fun ebayActiveUrl(url: String?): String? {
         if (url == null || "ebay." !in url) return null
-        return url.replace(Regex("&LH_(Sold|Complete)=1|&_sop=13"), "")
+        // v1.2.24 販売中は新しく出た順（_sop=10）
+        return url.replace(Regex("&LH_(Sold|Complete)=1|&_sop=13"), "") + "&_sop=10"
     }
 
     /** ハードオフ：販売終了も出る検索（exso を外す） */

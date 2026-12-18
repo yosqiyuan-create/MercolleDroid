@@ -18,6 +18,7 @@ object EbayParser {
     private val COND = Regex("^(Brand New|New|New \\(Other\\)|New with tags|New without tags|Open Box|Pre-Owned|Preowned|Used|Refurbished|Certified - Refurbished|Seller refurbished|For parts or not working|Parts Only|新品|未使用|中古|ジャンク)(\\s*[·|・].*)?$", RegexOption.IGNORE_CASE)
     private val ID = Regex("(Item number|Item ID|eBay item number|商品番号)\\s?[:：#]?\\s?([0-9]{9,14})", RegexOption.IGNORE_CASE)
     /** 商品名から外す飾り */
+    private val NEWL = Regex("^(New Listing|NEW LISTING|新規出品)", RegexOption.IGNORE_CASE)
     private val NAME_JUNK = Regex("^(New Listing|NEW LISTING|新規出品)\\s*|\\s*(Opens in a new window or tab|新しいウィンドウまたはタブに表示されます)\\s*$")
     /** 商品ではない物（eBay の案内カード等） */
     private val NOT_ITEM = Regex("^(Shop on eBay|eBay で買い物)$", RegexOption.IGNORE_CASE)
@@ -45,6 +46,7 @@ object EbayParser {
         var id = ""
         var ad = false
         var notItem = false
+        var newListing = false
         var offer = false
         var loc = ""
         val texts = ArrayList<String>()
@@ -81,7 +83,7 @@ object EbayParser {
             if (c.soldDate.isNotEmpty() || c.soldRaw.isNotEmpty()) soldShown++
             val mark = listOfNotNull(if (c.soldRaw.isNotEmpty()) "売り切れ" else null, if (c.offer) "ベストオファー" else null).joinToString("・")
             items += Item(c.name, whole, mark, "", c.cond, hi, "", c.id,
-                c.currency, c.amount.replace(",", ""), c.ship, c.soldDate, c.loc)
+                c.currency, c.amount.replace(",", ""), c.ship, c.soldDate, c.loc, c.newListing)
         }
 
         for (n in nodes) {
@@ -140,11 +142,14 @@ object EbayParser {
             }
             if (t.length <= 60) COND.find(t)?.let { if (cur.cond.isEmpty()) cur.cond = it.groupValues[1] }
             ID.find(t)?.let { cur.id = it.groupValues[2] }
+            // v1.2.24「New Listing」だけの文字（次の商品の印）
+            if (t.length <= 16 && NEWL.matches(t)) { if (cur.amount.isNotEmpty()) flush(); cur.newListing = true; continue }
             // 商品名（リンクの中の長めの文字）
             val nm0 = t.replace(NAME_JUNK, "").replace(NAME_JUNK, "").trim()
             if (link && nm0.length >= 8 && !NAV.matches(nm0) && !COND.matches(nm0)) {
                 if (cur.amount.isNotEmpty()) { flush(); ITM.find(n.url)?.let { cur.id = it.groupValues[1] } }
                 if (NOT_ITEM.matches(nm0)) cur.notItem = true
+                if (NEWL.containsMatchIn(t)) cur.newListing = true
                 if (cur.name.isEmpty() || nm0.length > cur.name.length && !cur.name.contains(nm0)) cur.name = nm0
             } else if (link && NOT_ITEM.matches(nm0)) {
                 if (cur.amount.isNotEmpty()) flush()
