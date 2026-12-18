@@ -719,14 +719,16 @@ class MainActivity : Activity() {
     private fun collectFromMercolle(id: String, word0: String, url0: String) {
         val word = word0.trim()
         val site = siteOfId(id)
-        if (word.isEmpty()) { Toast.makeText(this, "検索ワードを入れてください", Toast.LENGTH_SHORT).show(); return }
+        // v1.2.23 eBay は検索ワードを使わない（日本から出品された物を分類ごとに広く集める）
+        if (word.isEmpty() && site != Site.EBAY) { Toast.makeText(this, "検索ワードを入れてください", Toast.LENGTH_SHORT).show(); return }
         if (Collector.running || Collector.waitingSold) { Toast.makeText(this, "収集中です", Toast.LENGTH_SHORT).show(); return }
-        val url = (if (site != null && site.shop) ShopSites.url(site, word) else null) ?: url0.trim()
+        val url = (if (site == Site.EBAY) ShopSites.ebaySoldUrl("", ShopSites.EBAY_CATS.first().first)
+            else if (site != null && site.shop) ShopSites.url(site, word) else null) ?: url0.trim()
         if (url.isEmpty()) { Toast.makeText(this, "検索のURLがありません", Toast.LENGTH_SHORT).show(); return }
         val svc = ScrollService.instance
         openOutside(Uri.parse(url))
-        // openOutside は検索ワードを消してから非同期で読み直すので、渡された言葉をここで覚え直す
-        FleaTarget.setKeyword(this, word)
+        // openOutside は検索ワードを消してから非同期で読み直すので、渡された言葉をここで覚え直す（eBay は言葉を使わない）
+        FleaTarget.setKeyword(this, if (site == Site.EBAY) "(eBay 日本から出品・全分類)" else word)
         if (svc == null) { Toast.makeText(this, "ユーザー補助がオフなので開くだけです", Toast.LENGTH_LONG).show(); return }
         val me = packageName
         Thread({

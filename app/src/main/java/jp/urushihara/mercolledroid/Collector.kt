@@ -173,6 +173,9 @@ object Collector {
 
     /** 1回の収集（販売中＋売り切れ）で共通の物 */
     private class Ctx(val site: Site, val closed: Boolean, val word: String, val url: String?) {
+        /** v1.2.23 eBay：今集めている分類の名前（保存に付ける）と、1つの分類で進むページの上限 */
+        var cat = ""
+        var maxPages = MAX_PAGES
         /** 今開いている検索の URL（ハードオフの2回目で変わる。次のページの URL を作る元） */
         var curUrl: String? = url
         val seen = HashSet<String>()
@@ -514,9 +517,47 @@ object Collector {
      * v1.2.19 eBay：売れた物（Sold listings・日本から）→ 販売中（同じ検索の Sold を外した物）の2回。混ぜない。
      * 売れた物で「裏文字に商品名なし」なら販売中も集めない
      */
+    /**
+     * v1.2.23 eBay は他のサイトと違う集め方（漆原さん指定）：検索ワードを使わず、日本から出品された物を
+     * 一番上の分類（_sacat）ごとに広く集める。分類の順番は毎回ばらばら。分類ごとに 売れた物（新しい順）→ 販売中（新しい順）。
+     * 売れた物は前回分に着いたら止め、1つの分類で進むのは数ページまで。分類の間は数十秒あける。
+     * 「裏文字に商品名なし」の分類は飛ばす。エラー・確認画面・日本に絞れない時は全体を止める
+     */
     private fun runEbay(svc: ScrollService, c: Ctx): String {
         ebayKnown = loadEbayKnown(svc)
+        ebayScreenLogged = false
         CollectState.log("eBay 前に集めた売れた物 ${ebayKnown.size}件（商品IDで重複を除く）")
+        if (c.word.isNotBlank() && !c.word.startsWith("(eBay")) return runEbayOne(svc, c)
+        val cats = ShopSites.EBAY_CATS.shuffled(rnd)
+        CollectState.log("eBay 検索ワードなし・日本から出品・${cats.size}分類を順に（${cats.joinToString("、") { it.second }}）")
+        var last = ""
+        for ((i, cat) in cats.withIndex()) {
+            if (stopReq) return "止める"
+            if (i > 0) {
+                val w = rl(25_000, 90_000)
+                CollectState.log("次の分類まで${w / 1000}秒")
+                sleepUnlessStopped(w)
+                if (stopReq) return "止める"
+            }
+            val u = ShopSites.ebaySoldUrl("", cat.first)
+            c.cat = cat.second
+            c.maxPages = rl(3, 7).toInt()
+            CollectState.log("分類 ${i + 1}/${cats.size} ${cat.second}（${c.maxPages}ページまで）")
+            if (!openInChrome(svc, u)) continue
+            sleepUnlessStopped(SWITCH_WAIT_MS + rl(500, 3500))
+            c.curUrl = u
+            last = runEbayOne(svc, c)
+            CollectState.log("分類 ${cat.second} 終わり ${reasonLabel(last)}")
+            if (last == "止める" || last.startsWith("エラー") || last.startsWith("確認画面") || last == "日本に絞れず") return last
+            stopReq = false
+        }
+        return "最後(全分類)"
+    }
+
+    @Volatile private var ebayScreenLogged = false
+
+    /** eBay の1つの検索（分類）：売れた物 → 販売中 */
+    private fun runEbayOne(svc: ScrollService, c: Ctx): String {
         val r = runPhase(svc, c, Stage.SOLD)
         if (r.startsWith("エラー") || r.startsWith("確認画面") || r == "止める" || r == "裏文字に商品名なし" || r == "日本に絞れず") return r
         val u = ShopSites.ebayActiveUrl(c.curUrl) ?: return r
@@ -742,7 +783,9 @@ object Collector {
                     pr0 = CollectParser.parse(rr.nodes, site, closed)
                     tries++
                 }
-                logFirstScreen(site, rr)
+                // v1.2.23 eBay は分類が多いので、裏の文字は最初の分類の分だけ出す
+                if (site != Site.EBAY || !ebayScreenLogged) logFirstScreen(site, rr)
+                if (site == Site.EBAY) ebayScreenLogged = true
                 if (stopReq) { reason = "止める"; return@run }
                 if (pr0.items.isEmpty() && blockedText(rr.nodes) == null) {
                     CollectState.log("${site.label} 裏文字に商品名なし")
@@ -804,7 +847,8 @@ object Collector {
                         CollectState.add(it.name, it.price, mk, it.site.ifEmpty { site.label }, it.cond, it.high, it.stock, it.id,
                             it.currency, it.amount, it.ship,
                             // v1.2.19 eBay の売れた物で売れた日が読めない時は、集めた日で代用
-                            it.soldDate.ifEmpty { if (site == Site.EBAY && stage == Stage.SOLD) today() else "" })
+                            it.soldDate.ifEmpty { if (site == Site.EBAY && stage == Stage.SOLD) today() else "" },
+                            c.cat, it.loc)
                         nNew++
                         nDup += extra - 1
                     } else {
@@ -946,7 +990,7 @@ object Collector {
                 }
 
                 // 次のページへ（前のページで1件も増えなかった時は進まない）
-                if (site.paged && page < MAX_PAGES && !(page > 1 && newSincePage == 0)) {
+                if (site.paged && page < c.maxPages && !(page > 1 && newSincePage == 0)) {
                     val next = findNext(rr.nodes)
                     val pageUrl = if (next == null) ShopSites.pageUrl(site, c.curUrl, page + 1) else null
                     if (next == null && pageUrl != null) {
@@ -1065,7 +1109,14 @@ object Collector {
     private fun save(c: Context) {
         val text = CollectState.tsv()
         if (text.isEmpty()) { CollectState.log("保存 0件のため保存なし"); return }
-        val name = "collect_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(CollectState.startedAt)) + ".tsv"
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(CollectState.startedAt))
+        writeDownload(c, "collect_$stamp.tsv", text, true)
+        // v1.2.23 eBay のまとめ（分類ごと・よく売れている物と値段）。データ蔵に渡す用
+        val sum = try { CollectState.ebaySummary() } catch (_: Throwable) { "" }
+        if (sum.isNotEmpty()) writeDownload(c, "ebay_summary_$stamp.tsv", sum, false)
+    }
+
+    private fun writeDownload(c: Context, name: String, text: String, main: Boolean) {
         try {
             val bytes = text.toByteArray(Charsets.UTF_8)
             val label = "${Environment.DIRECTORY_DOWNLOADS}/$FOLDER/$name"
@@ -1084,7 +1135,7 @@ object Collector {
                 dir.mkdirs()
                 File(dir, name).writeBytes(bytes)
             }
-            CollectState.savedPath = label
+            if (main) CollectState.savedPath = label
             CollectState.log("保存 $label")
         } catch (t: Throwable) {
             CollectState.log("保存エラー $name\n" + android.util.Log.getStackTraceString(t))

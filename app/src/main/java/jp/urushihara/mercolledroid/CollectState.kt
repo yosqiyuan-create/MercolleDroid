@@ -21,7 +21,9 @@ object CollectState {
     class CItem(val name: String, val price: Int, val mark: String, val site: String, val word: String, val at: Long,
                 val cond: String = "", val high: Int = 0, val stock: String = "", val id: String = "",
                 /** v1.2.19 eBay：通貨・元の通貨のままの金額・送料・売れた日 */
-                val currency: String = "", val amount: String = "", val ship: String = "", val soldDate: String = "")
+                val currency: String = "", val amount: String = "", val ship: String = "", val soldDate: String = "",
+                /** v1.2.23 eBay：分類（eBay のカテゴリ）・所在地 */
+                val cat: String = "", val loc: String = "")
 
     /** v1.2.17 サイトごとの重複・除外の数（結果にサイトごとの件数を出す） */
     private val siteDup = LinkedHashMap<String, Int>()
@@ -139,7 +141,8 @@ object CollectState {
                 val p = l.split('\t')
                 if (p.size >= 6) items += CItem(p[0], p[1].toIntOrNull() ?: 0, p[2], p[3], p[4], p[5].toLongOrNull() ?: 0,
                     p.getOrElse(6) { "" }, p.getOrNull(7)?.toIntOrNull() ?: 0, p.getOrElse(8) { "" }, p.getOrElse(9) { "" },
-                    p.getOrElse(10) { "" }, p.getOrElse(11) { "" }, p.getOrElse(12) { "" }, p.getOrElse(13) { "" })
+                    p.getOrElse(10) { "" }, p.getOrElse(11) { "" }, p.getOrElse(12) { "" }, p.getOrElse(13) { "" },
+                    p.getOrElse(14) { "" }, p.getOrElse(15) { "" })
             }
             f("log.txt")?.takeIf { it.exists() }?.readLines()?.let { log += it }
             val wasRunning = o.optString("phase") == Phase.RUNNING.name
@@ -176,11 +179,11 @@ object CollectState {
     }
 
     fun add(name: String, price: Int, mark: String, itemSite: String = "", cond: String = "", high: Int = 0, stock: String = "", id: String = "",
-            currency: String = "", amount: String = "", ship: String = "", soldDate: String = "") {
+            currency: String = "", amount: String = "", ship: String = "", soldDate: String = "", cat: String = "", loc: String = "") {
         synchronized(this) {
-            val it = CItem(name, price, mark, itemSite.ifEmpty { site }, word, System.currentTimeMillis(), cond, high, stock, id, currency, amount, ship, soldDate)
+            val it = CItem(name, price, mark, itemSite.ifEmpty { site }, word, System.currentTimeMillis(), cond, high, stock, id, currency, amount, ship, soldDate, cat, loc)
             items += it
-            appendFile("items.tsv", "${esc(it.name)}\t${it.price}\t${it.mark}\t${it.site}\t${esc(it.word)}\t${it.at}\t${esc(it.cond)}\t${it.high}\t${esc(it.stock)}\t${esc(it.id)}\t${it.currency}\t${it.amount}\t${esc(it.ship)}\t${it.soldDate}")
+            appendFile("items.tsv", "${esc(it.name)}\t${it.price}\t${it.mark}\t${it.site}\t${esc(it.word)}\t${it.at}\t${esc(it.cond)}\t${it.high}\t${esc(it.stock)}\t${esc(it.id)}\t${it.currency}\t${it.amount}\t${esc(it.ship)}\t${it.soldDate}\t${esc(it.cat)}\t${esc(it.loc)}")
         }
     }
 
@@ -269,8 +272,36 @@ object CollectState {
         items.joinToString("") {
             "${esc(it.name)}\t${it.price}\t${markLabel(it.mark)}\t${it.site}\t${esc(it.word)}\t${dateFmt.format(Date(it.at))}" +
                 "\t${esc(it.cond)}\t${if (it.high > 0) it.high.toString() else ""}\t${esc(it.stock)}\t${esc(it.id)}" +
-                "\t${it.currency}\t${it.amount}\t${esc(it.ship)}\t${it.soldDate}\n"
+                "\t${it.currency}\t${it.amount}\t${esc(it.ship)}\t${it.soldDate}\t${esc(it.cat)}\t${esc(it.loc)}\n"
         }
+    }
+
+    /**
+     * v1.2.23 eBay のまとめ（データ蔵に渡す用）。2つの表をタブ区切りで：
+     *  1) 分類ごと：分類、通貨、売れた数、販売中の数、売れた値段の中央値・最安・最高
+     *  2) よく売れている物：商品名の頭の5語が同じ物をまとめ、売れた数の多い順（2件以上）。分類、通貨、売れた数、中央値・最安・最高、例の商品名
+     * 値段は元の通貨のまま（通貨ごとに分ける）。円換算はデータ蔵
+     */
+    fun ebaySummary(): String = synchronized(this) {
+        val eb = items.filter { it.site == "eBay" && it.currency.isNotEmpty() }
+        if (eb.isEmpty()) return ""
+        fun num(x: CItem) = x.amount.toDoubleOrNull() ?: x.price.toDouble()
+        fun med(l: List<Double>): Double { val s = l.sorted(); return if (s.isEmpty()) 0.0 else if (s.size % 2 == 1) s[s.size / 2] else (s[s.size / 2 - 1] + s[s.size / 2]) / 2 }
+        fun f(d: Double) = if (d == Math.floor(d)) d.toLong().toString() else "%.2f".format(Locale.US, d)
+        val sb = StringBuilder()
+        sb.append("# 分類ごと\n分類\t通貨\t売れた数\t販売中の数\t売れた値段の中央値\t最安\t最高\n")
+        eb.groupBy { it.cat to it.currency }.entries.sortedByDescending { e -> e.value.count { "売り切れ" in it.mark } }.forEach { (k, l) ->
+            val sold = l.filter { "売り切れ" in it.mark }.map(::num)
+            sb.append("${esc(k.first)}\t${k.second}\t${sold.size}\t${l.count { it.mark.startsWith("販売中") }}\t${f(med(sold))}\t${f(sold.minOrNull() ?: 0.0)}\t${f(sold.maxOrNull() ?: 0.0)}\n")
+        }
+        sb.append("\n# よく売れている物（商品名の頭の5語が同じ物、売れた数2件以上）\n分類\t通貨\t売れた数\t中央値\t最安\t最高\t例の商品名\n")
+        fun head5(n: String) = n.lowercase(Locale.US).replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim().split(' ').filter { it.isNotEmpty() }.take(5).joinToString(" ")
+        eb.filter { "売り切れ" in it.mark }.groupBy { Triple(it.cat, it.currency, head5(it.name)) }.filter { it.value.size >= 2 }
+            .entries.sortedByDescending { it.value.size }.take(300).forEach { (k, l) ->
+                val p = l.map(::num)
+                sb.append("${esc(k.first)}\t${k.second}\t${l.size}\t${f(med(p))}\t${f(p.min())}\t${f(p.max())}\t${esc(l.first().name)}\n")
+            }
+        sb.toString()
     }
 
     fun logText(): String = synchronized(this) { log.joinToString("\n") }

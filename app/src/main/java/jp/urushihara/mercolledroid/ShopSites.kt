@@ -21,9 +21,24 @@ object ShopSites {
         Site.GEO -> sjis(word).let { "https://ec.geo-online.co.jp/shop/goods/search.aspx?search=x&keyword0=$it&search=x&submit1=%91%97%90M&keyword=$it" }
         // v1.2.19 eBay：売れた物だけ（LH_Sold・LH_Complete）、日本にある物（LH_LocatedIn＋_salic=104）
         // v1.2.20 漆原さん指定の形＋終わった日の新しい順（_sop=13）。前回分に着いたら止める
-        Site.EBAY -> "https://www.ebay.com/sch/i.html?_nkw=${utf8(word)}&LH_Sold=1&LH_Complete=1&_sop=13&LH_LocatedIn=1&_salic=104"
+        Site.EBAY -> ebaySoldUrl(word, "0")
         else -> null
     }
+
+    /** v1.2.23 eBay：売れた物・日本にある物・新しい順。word が空なら分類（_sacat）だけで広く */
+    fun ebaySoldUrl(word: String, cat: String): String =
+        "https://www.ebay.com/sch/i.html?_nkw=${utf8(word)}&_sacat=$cat&LH_Sold=1&LH_Complete=1&_sop=13&LH_LocatedIn=1&_salic=104"
+
+    /** v1.2.23 eBay の分類（一番上の分類。検索ワード無しでこれを1つずつ開く。分類の番号は eBay の物） */
+    val EBAY_CATS = listOf(
+        "1" to "Collectibles", "220" to "Toys & Hobbies", "625" to "Cameras & Photo", "281" to "Jewelry & Watches",
+        "1249" to "Video Games & Consoles", "11233" to "Music", "11450" to "Clothing, Shoes & Accessories", "293" to "Consumer Electronics",
+        "619" to "Musical Instruments & Gear", "20081" to "Antiques", "550" to "Art", "267" to "Books & Magazines",
+        "11700" to "Home & Garden", "15032" to "Cell Phones & Accessories", "58058" to "Computers/Tablets & Networking", "26395" to "Health & Beauty",
+        "870" to "Pottery & Glass", "11116" to "Coins & Paper Money", "260" to "Stamps", "237" to "Dolls & Bears",
+        "11232" to "Movies & TV", "888" to "Sporting Goods", "64482" to "Sports Mem, Cards & Fan Shop", "45100" to "Entertainment Memorabilia",
+        "14339" to "Crafts", "12576" to "Business & Industrial", "2984" to "Baby", "1281" to "Pet Supplies", "99" to "Everything Else",
+    )
 
     /** eBay：同じ検索の販売中（Sold・Complete を外す） */
     fun ebayActiveUrl(url: String?): String? {
