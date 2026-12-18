@@ -188,6 +188,9 @@ object Collector {
         var soldN = 0
         var activeN = 0
         var outside = 0
+        // v1.2.27 ログイン画面が出た回（販売中／売り切れ）と、売れた物を「終了した物」から取るか
+        var loginStage: Stage? = null
+        var completedOnly = false
         // v1.2.26 確かめ用（最初の分類で、記録に所在地＝日本・売れた日・商品IDが入っているか）
         var soldWithDate = 0
         var noId = 0
@@ -565,12 +568,15 @@ object Collector {
             CollectState.log("分類 ${i + 1}/${cats.size} ${cat.second}（${if (c.firstRun) "初回：直近24時間分（売れた日 ${c.soldEdge} 以降・販売中は New Listing）" else "前回の境目：売れた日 ${c.soldEdge} より前・販売中は前に集めた商品"}まで）")
             // v1.2.25 検索結果ページの形を順に試す（分類ページへ飛ばされたら次の形）
             for (form in 0 until ShopSites.EBAY_FORMS) {
-                val u = ShopSites.ebaySoldUrl("", cat.first, form)
+                val u = ShopSites.ebaySoldUrl("", cat.first, form, c.completedOnly)
                 if (form > 0) { sleepUnlessStopped(rl(8_000, 20_000)); if (stopReq) return "止める" }
                 if (!openInChrome(svc, u)) break
                 sleepUnlessStopped(SWITCH_WAIT_MS + rl(500, 3500))
                 c.curUrl = u
+                c.loginStage = null
                 last = runEbayOne(svc, c)
+                // v1.2.28 漆原さん指定：ログイン画面が出たらその場で止める（ログインしない・開き直さない。理由はログ）
+                if (last == "ログイン画面") break
                 if (last != "分類ページ") break
                 CollectState.log("分類 ${cat.second} 分類ページへ飛ばされた（形${form + 1}）${if (form + 1 < ShopSites.EBAY_FORMS) "。別の形で開き直す" else ""}")
             }
@@ -578,6 +584,10 @@ object Collector {
             if (last == "止める" || last.startsWith("エラー") || last.startsWith("確認画面")) return last
             // v1.2.26 分類ページ（/b/）へ飛んだら成功扱いにせず止める（最終表示URLはログに出してある）
             if (last == "分類ページ" || last == "URL確認できず") return last
+            if (last == "ログイン画面") {
+                CollectState.log("eBay ログイン画面が出たので止めた（ログインはしない。メールアドレス・パスワードは入れない・覚えない。開き直さない）")
+                return last
+            }
             // v1.2.26 最初の分類（Collectibles）で確かめる：売れた物と販売中の両方が集まり、記録に所在地＝日本・売れた日・商品IDが入っているか
             if (i == 0) {
                 val ng = ArrayList<String>()
@@ -644,7 +654,7 @@ object Collector {
     /** eBay の1つの検索（分類）：売れた物 → 販売中 */
     private fun runEbayOne(svc: ScrollService, c: Ctx): String {
         val r = runPhase(svc, c, Stage.SOLD)
-        if (r.startsWith("エラー") || r.startsWith("確認画面") || r == "止める" || r == "裏文字に商品名なし" || r == "日本に絞れず" || r == "分類ページ" || r == "URL確認できず") return r
+        if (r.startsWith("エラー") || r.startsWith("確認画面") || r == "止める" || r == "裏文字に商品名なし" || r == "日本に絞れず" || r == "分類ページ" || r == "URL確認できず" || r == "ログイン画面") return r
         val u = ShopSites.ebayActiveUrl(c.curUrl) ?: return r
         stopReq = false
         CollectState.log("切り替え 販売中へ")
@@ -717,7 +727,16 @@ object Collector {
     private var lastPeekName = ""
     private var lastPeekWait = 0L
     /** 商品カードの中でも押さない物（念のため） */
-    private val PEEK_NG = Regex("購入|カートに|いいね|コメント|お気に入り|フォロー|入札|オファー|値下げ")
+    private val PEEK_NG = Regex("購入|カートに|いいね|コメント|お気に入り|フォロー|入札|オファー|値下げ|ログイン|" +
+        "Watch|watchlist|Sign in|Register|Buy It Now|Add to cart|Make offer|Place bid|Save|Follow|Share|Seller|Feedback|Contact", RegexOption.IGNORE_CASE)
+
+    // v1.2.27 ログイン画面（ログインはしない。出たら止める）
+    private val LOGIN_TEXT = Regex("Email or username|Sign in to your account|Hello! Sign in|Stay signed in|Continue with (Google|Apple|Facebook)|Use a passkey|メールアドレスまたはユーザー名|サインインしたままにする")
+    private fun loginShown(svc: ScrollService, rr: ScrollService.ReadResult): String? {
+        val ub = svc.chromeUrl()
+        if ("signin." in ub || "/signin" in ub || "/login" in ub) return ub
+        return rr.nodes.firstOrNull { it.text.length <= 60 && LOGIN_TEXT.containsMatchIn(it.text) }?.let { "「${it.text.trim()}」 ${ub}" }
+    }
 
     private fun peekCount(svc: ScrollService, c: Ctx): Int {
         val rr = svc.readNodes(READ_MAX_NODES)
@@ -860,6 +879,12 @@ object Collector {
             // v1.2.25 eBay：分類ページ（/b/…）へ飛ばされていないか、アドレス欄で確かめる
             if (site == Site.EBAY) {
                 sleepUnlessStopped(rl(800, 1600))
+                rr = svc.readNodes(READ_MAX_NODES)
+                loginShown(svc, rr)?.let {
+                    CollectState.log("eBay ログイン画面が出た（${stage.label.ifEmpty { "1回" }}の最初の画面。ログインはしない）$it")
+                    c.loginStage = stage
+                    reason = "ログイン画面"; return@run
+                }
                 val ub = svc.chromeUrl()
                 CollectState.log("eBay 開いているページ ${ub.ifEmpty { "(アドレス欄を読めず)" }}")
                 if ("/b/" in ub || (ub.isNotEmpty() && "/sch/" !in ub)) {
@@ -919,6 +944,11 @@ object Collector {
                 round++
                 // v1.2.11 エラー・確認画面（ログイン確認、アクセス制限など）が出たら、その場で止まる（やり直さない）
                 blockedText(rr.nodes)?.let { reason = "確認画面: $it"; CollectState.log("確認画面 「$it」"); return@run }
+                if (site == Site.EBAY) loginShown(svc, rr)?.let {
+                    CollectState.log("eBay ログイン画面が出た（${stage.label}の${page}ページ目の途中。ログインはしない）$it")
+                    c.loginStage = stage
+                    reason = "ログイン画面"; return@run
+                }
                 val pr = CollectParser.parse(rr.nodes, site, closed)
 
                 // 同じ読みの中で同じ物が何個あるか。前の読みにも同じ数あれば、同じ物を読み直しただけ
@@ -935,6 +965,8 @@ object Collector {
                         val e = list.first()
                         // v1.2.20 所在地が日本以外と出ている物は日本分にしない（除外）
                         if (e.loc.isNotEmpty() && !JAPAN.containsMatchIn(e.loc)) { if (excludedKeys.add("foreign\t$k")) c.foreign++; continue }
+                        // v1.2.27「終了した物」から取る時は、売れた印（Sold 日付）のある物だけ
+                        if (stage == Stage.SOLD && c.completedOnly && "売り切れ" !in e.mark) { excludedKeys.add("unsold\t$k"); continue }
                         // v1.2.24 境目より古い物（売れた物＝前回の境目の日より前・前に集めた商品ID、販売中＝前に集めた商品ID・初回は New Listing でない物）は
                         // 集めず、続けて出たら「境目に到達」で止める
                         val old = when (stage) {
@@ -1181,6 +1213,7 @@ object Collector {
         r == "スクロール不可" -> "スクロールが動かなかった"
         r.startsWith("最後") -> "最後まで集めた" + r.removePrefix("最後")
         r.startsWith("確認画面") -> "エラー・確認画面が出た（${r.removePrefix("確認画面: ")}）"
+        r == "ログイン画面" -> "ログイン画面が出た（ログインはしない。出た時の URL と場所はログ）"
         r == "分類ページ" -> "eBay が分類ページ（/b/）へ飛んだ（最終表示URLはログ）"
         r == "URL確認できず" -> "eBay のアドレス欄を読めず、検索結果の形か確かめられなかった"
         r == "上限" -> "上限（${MAX_ROUNDS}回または3時間）"
