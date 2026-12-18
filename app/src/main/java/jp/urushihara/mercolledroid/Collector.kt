@@ -188,6 +188,11 @@ object Collector {
         var soldN = 0
         var activeN = 0
         var outside = 0
+        // v1.2.26 確かめ用（最初の分類で、記録に所在地＝日本・売れた日・商品IDが入っているか）
+        var soldWithDate = 0
+        var noId = 0
+        var noLoc = 0
+        var foreign = 0
         /** 今開いている検索の URL（ハードオフの2回目で変わる。次のページの URL を作る元） */
         var curUrl: String? = url
         val seen = HashSet<String>()
@@ -571,8 +576,23 @@ object Collector {
             }
             finishEbayCat(svc, c, last)
             if (last == "止める" || last.startsWith("エラー") || last.startsWith("確認画面")) return last
-            // v1.2.25 日本に絞れない・分類ページになる分類は、その分類だけ飛ばして次へ（全体は止めない。世界中の物は集めない）
-            if (last == "日本に絞れず" || last == "分類ページ") CollectState.log("分類 ${cat.second} は集めずに次の分類へ")
+            // v1.2.26 分類ページ（/b/）へ飛んだら成功扱いにせず止める（最終表示URLはログに出してある）
+            if (last == "分類ページ" || last == "URL確認できず") return last
+            // v1.2.26 最初の分類（Collectibles）で確かめる：売れた物と販売中の両方が集まり、記録に所在地＝日本・売れた日・商品IDが入っているか
+            if (i == 0) {
+                val ng = ArrayList<String>()
+                if (last == "日本に絞れず") ng += "日本に絞れているか確かめられない"
+                if (c.soldN == 0) ng += "売れた物が0件"
+                if (c.activeN == 0) ng += "販売中が0件"
+                if (c.foreign > 0) ng += "日本以外の所在地が${c.foreign}件混ざった"
+                if (c.noLoc > 0) ng += "所在地なしが${c.noLoc}件"
+                if (c.soldN > 0 && c.soldWithDate < c.soldN) ng += "売れた日が読めない売れた物が${c.soldN - c.soldWithDate}件"
+                if (c.noId > 0) ng += "商品IDなしが${c.noId}件"
+                CollectState.log("確かめ ${cat.second}：売れた物${c.soldN}件（売れた日あり${c.soldWithDate}） 販売中${c.activeN}件 所在地なし${c.noLoc} 日本以外${c.foreign} 商品IDなし${c.noId} → ${if (ng.isEmpty()) "合格。29分類を順番に回る" else "不合格（" + ng.joinToString("・") + "）"}")
+                if (ng.isNotEmpty()) return "確かめ不合格: " + ng.joinToString("・")
+            }
+            // v1.2.25 日本に絞れない分類は、その分類だけ飛ばして次へ（世界中の物は集めない）
+            if (last == "日本に絞れず") CollectState.log("分類 ${cat.second} は集めずに次の分類へ")
             stopReq = false
         }
         return "最後(全分類)"
@@ -596,6 +616,7 @@ object Collector {
         c.activeKnown = try { activeFile(svc, id).takeIf { it.exists() }?.readLines()?.filter { it.isNotBlank() }?.toHashSet() } catch (_: Throwable) { null } ?: emptySet()
         if (!c.firstRun && c.activeKnown.isEmpty()) c.firstRun = true
         c.activeNew.clear(); c.soldOldest = ""; c.soldN = 0; c.activeN = 0; c.outside = 0
+        c.soldWithDate = 0; c.noId = 0; c.noLoc = 0; c.foreign = 0
         if (st != null) CollectState.log("分類 ${c.cat.ifEmpty { id }} 前回 ${st.optString("lastRunText")} 一番古い売れた日 ${st.optString("oldest").ifEmpty { "なし" }}")
     }
 
@@ -623,7 +644,7 @@ object Collector {
     /** eBay の1つの検索（分類）：売れた物 → 販売中 */
     private fun runEbayOne(svc: ScrollService, c: Ctx): String {
         val r = runPhase(svc, c, Stage.SOLD)
-        if (r.startsWith("エラー") || r.startsWith("確認画面") || r == "止める" || r == "裏文字に商品名なし" || r == "日本に絞れず" || r == "分類ページ") return r
+        if (r.startsWith("エラー") || r.startsWith("確認画面") || r == "止める" || r == "裏文字に商品名なし" || r == "日本に絞れず" || r == "分類ページ" || r == "URL確認できず") return r
         val u = ShopSites.ebayActiveUrl(c.curUrl) ?: return r
         stopReq = false
         CollectState.log("切り替え 販売中へ")
@@ -841,7 +862,15 @@ object Collector {
                 sleepUnlessStopped(rl(800, 1600))
                 val ub = svc.chromeUrl()
                 CollectState.log("eBay 開いているページ ${ub.ifEmpty { "(アドレス欄を読めず)" }}")
-                if ("/b/" in ub || (ub.isNotEmpty() && "/sch/" !in ub)) { reason = "分類ページ"; return@run }
+                if ("/b/" in ub || (ub.isNotEmpty() && "/sch/" !in ub)) {
+                    CollectState.log("eBay 分類ページへ飛んだ（成功扱いにしない）最終表示URL $ub")
+                    reason = "分類ページ"; return@run
+                }
+                if (ub.isEmpty()) {
+                    CollectState.log("eBay アドレス欄を読めないので検索結果の形（/sch/）か確かめられない（成功扱いにしない）")
+                    reason = "URL確認できず"; return@run
+                }
+                CollectState.log("eBay 検索結果の形（/sch/）で集める 最終表示URL $ub")
             }
             // v1.2.17 お店のサイト：最初の画面の裏の文字をログに出し、商品名と値段の組が取れなければそのサイトは止める
             // v1.2.21 メルカリ・ラクマ（Web）も同じ
@@ -905,7 +934,7 @@ object Collector {
                     if (site == Site.EBAY) {
                         val e = list.first()
                         // v1.2.20 所在地が日本以外と出ている物は日本分にしない（除外）
-                        if (e.loc.isNotEmpty() && !JAPAN.containsMatchIn(e.loc)) { excludedKeys.add("foreign\t$k"); continue }
+                        if (e.loc.isNotEmpty() && !JAPAN.containsMatchIn(e.loc)) { if (excludedKeys.add("foreign\t$k")) c.foreign++; continue }
                         // v1.2.24 境目より古い物（売れた物＝前回の境目の日より前・前に集めた商品ID、販売中＝前に集めた商品ID・初回は New Listing でない物）は
                         // 集めず、続けて出たら「境目に到達」で止める
                         val old = when (stage) {
@@ -926,10 +955,15 @@ object Collector {
                         if (site == Site.EBAY && stage == Stage.SOLD) {
                             ebayRemember(svc, k)
                             c.soldN++
+                            if (it.soldDate.isNotEmpty()) c.soldWithDate++
                             val d = it.soldDate.ifEmpty { today() }
                             if (c.soldOldest.isEmpty() || d < c.soldOldest) c.soldOldest = d
                         }
                         if (site == Site.EBAY && stage == Stage.ON_SALE) { c.activeNew += k; c.activeN++ }
+                        if (site == Site.EBAY) {
+                            if (it.id.isEmpty()) c.noId++
+                            if (it.loc.isEmpty()) c.noLoc++
+                        }
                         CollectState.add(it.name, it.price, mk, it.site.ifEmpty { site.label }, it.cond, it.high, it.stock, it.id,
                             it.currency, it.amount, it.ship,
                             // v1.2.19 eBay の売れた物で売れた日が読めない時は、集めた日で代用
@@ -1147,6 +1181,8 @@ object Collector {
         r == "スクロール不可" -> "スクロールが動かなかった"
         r.startsWith("最後") -> "最後まで集めた" + r.removePrefix("最後")
         r.startsWith("確認画面") -> "エラー・確認画面が出た（${r.removePrefix("確認画面: ")}）"
+        r == "分類ページ" -> "eBay が分類ページ（/b/）へ飛んだ（最終表示URLはログ）"
+        r == "URL確認できず" -> "eBay のアドレス欄を読めず、検索結果の形か確かめられなかった"
         r == "上限" -> "上限（${MAX_ROUNDS}回または3時間）"
         r.isEmpty() -> "不明"
         else -> r
