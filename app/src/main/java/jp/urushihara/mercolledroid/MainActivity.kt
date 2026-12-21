@@ -722,10 +722,12 @@ class MainActivity : Activity() {
         // v1.2.23 eBay は検索ワードを使わない（日本から出品された物を分類ごとに広く集める）
         if (word.isEmpty() && site != Site.EBAY) { Toast.makeText(this, "検索ワードを入れてください", Toast.LENGTH_SHORT).show(); return }
         if (Collector.running || Collector.waitingSold) { Toast.makeText(this, "収集中です", Toast.LENGTH_SHORT).show(); return }
-        val url = (if (site == Site.EBAY) ShopSites.ebaySoldUrl("", ShopSites.EBAY_CATS.first().first)
+        val url = (if (site == Site.EBAY) ShopSites.ebayActiveUrl(ShopSites.ebaySoldUrl("", ShopSites.EBAY_CATS.first().first))
             else if (site != null && site.shop) ShopSites.url(site, word) else null) ?: url0.trim()
         if (url.isEmpty()) { Toast.makeText(this, "検索のURLがありません", Toast.LENGTH_SHORT).show(); return }
         val svc = ScrollService.instance
+        // v1.2.29 eBay：最初の分類の販売中を開く。収集はこの画面から始め、同じ URL をすぐ開き直さない
+        Collector.preOpenedUrl = if (site == Site.EBAY) url else null
         openOutside(Uri.parse(url))
         // openOutside は検索ワードを消してから非同期で読み直すので、渡された言葉をここで覚え直す（eBay は言葉を使わない）
         FleaTarget.setKeyword(this, if (site == Site.EBAY) "(eBay 日本から出品・全分類)" else word)

@@ -26,17 +26,18 @@ object ShopSites {
     }
 
     /** v1.2.23 eBay：売れた物・日本にある物・新しい順。word が空なら分類（_sacat）だけで広く */
-    fun ebaySoldUrl(word: String, cat: String, form: Int = 0, completedOnly: Boolean = false): String {
-        // v1.2.27 completedOnly＝「終了した物」（LH_Complete）だけ。売れた物（LH_Sold）でログインを求められた時に使い、売れた印のある物だけ取る
-        val f = (if (completedOnly) "LH_Complete=1" else "LH_Sold=1&LH_Complete=1") + "&_sop=13&LH_LocatedIn=1&_salic=104&LH_PrefLoc=99&rt=nc"
-        // v1.2.25 検索結果ページの形を2通り試す。v1.2.26 検索ワードが無い時は _nkw を付けない（空の検索ワードの形は使わない）
+    fun ebaySoldUrl(word: String, cat: String, form: Int = 0): String {
+        val f = "LH_Sold=1&LH_Complete=1&_sop=13&LH_LocatedIn=1&_salic=104&LH_PrefLoc=99&rt=nc"
+        // v1.2.26 検索ワードが無い時は _nkw を付けない（空の検索ワードの形は使わない）
         val kw = if (word.isBlank()) "" else "_nkw=${utf8(word)}&"
+        // v1.2.29 検索結果ページ（/sch/i.html）の形を3通り。/sch/分類/i.html は分類ページ（/b/）へ飛ばされやすいので最後
         return when (form) {
-            0 -> "https://www.ebay.com/sch/$cat/i.html?${kw}_sacat=$cat&$f"
-            else -> "https://www.ebay.com/sch/i.html?${kw}_sacat=$cat&_dcat=$cat&_from=R40&$f"
+            0 -> "https://www.ebay.com/sch/i.html?${kw}_sacat=$cat&_dcat=$cat&_from=R40&$f"
+            1 -> "https://www.ebay.com/sch/i.html?${kw}_sacat=$cat&_fsrp=1&_ipg=60&_dmd=1&$f"
+            else -> "https://www.ebay.com/sch/$cat/i.html?${kw}_sacat=$cat&$f"
         }
     }
-    const val EBAY_FORMS = 2
+    const val EBAY_FORMS = 3
 
     /** v1.2.23 eBay の分類（一番上の分類。検索ワード無しでこれを1つずつ開く。分類の番号は eBay の物） */
     val EBAY_CATS = listOf(
