@@ -333,6 +333,31 @@ class ScrollService : AccessibilityService() {
         return ok
     }
 
+    // ---------- v1.2.31 収集中は画面を消さない（見えない 1×1 の窓に FLAG_KEEP_SCREEN_ON。止めた時・終わった時に外す） ----------
+    private var awakeView: View? = null
+    fun keepScreenOn(on: Boolean) {
+        main.post {
+            val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            if (on) {
+                if (awakeView != null) return@post
+                try {
+                    val v = View(this)
+                    val lp = WindowManager.LayoutParams(1, 1,
+                        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+                        PixelFormat.TRANSPARENT).apply { gravity = Gravity.START or Gravity.TOP }
+                    wm.addView(v, lp)
+                    awakeView = v
+                } catch (_: Throwable) {}
+            } else {
+                val v = awakeView ?: return@post
+                try { wm.removeView(v) } catch (_: Throwable) {}
+                awakeView = null
+            }
+        }
+    }
+
     // ---------- 浮動ボタン ----------
     fun showOverlay(stop: () -> Unit) {
         onStop = stop

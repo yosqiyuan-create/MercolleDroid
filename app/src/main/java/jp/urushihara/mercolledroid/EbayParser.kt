@@ -18,8 +18,9 @@ object EbayParser {
     private val COND = Regex("^(Brand New|New|New \\(Other\\)|New with tags|New without tags|Open Box|Pre-Owned|Preowned|Used|Refurbished|Certified - Refurbished|Seller refurbished|For parts or not working|Parts Only|新品|未使用|中古|ジャンク)(\\s*[·|・].*)?$", RegexOption.IGNORE_CASE)
     private val ID = Regex("(Item number|Item ID|eBay item number|商品番号)\\s?[:：#]?\\s?([0-9]{9,14})", RegexOption.IGNORE_CASE)
     /** 商品名から外す飾り */
-    private val NEWL = Regex("^(New Listing|NEW LISTING|新規出品)", RegexOption.IGNORE_CASE)
-    private val NAME_JUNK = Regex("^(New Listing|NEW LISTING|新規出品)\\s*|\\s*(Opens in a new window or tab|新しいウィンドウまたはタブに表示されます)\\s*$")
+    // v1.2.33 日本語の画面の書き方も（新規出品・新着出品・新着・新しい出品）
+    private val NEWL = Regex("^(New Listing|NEW LISTING|Newly listed|新規出品|新着出品|新しい出品|新着)", RegexOption.IGNORE_CASE)
+    private val NAME_JUNK = Regex("^(New Listing|NEW LISTING|Newly listed|新規出品|新着出品|新しい出品|新着)\\s*|\\s*(Opens in a new window or tab|新しいウィンドウまたはタブに表示されます)\\s*$")
     /** 商品ではない物（eBay の案内カード等） */
     private val NOT_ITEM = Regex("^(Shop on eBay|eBay で買い物)$", RegexOption.IGNORE_CASE)
     private val NAV = Regex(
@@ -31,10 +32,32 @@ object EbayParser {
     private val FEWER = Regex("Results matching fewer words|言葉の少ない|一致する語が少ない", RegexOption.IGNORE_CASE)
     private val ITM = Regex("/itm/(?:[^/?#]+/)?([0-9]{9,14})")
     private val OFFER = Regex("Best Offer accepted|Best offer accepted|ベストオファー(を)?承認|ベストオファー成立|値下げ交渉成立", RegexOption.IGNORE_CASE)
-    private val LOC = Regex("^(from|Located in|所在地[:：]?)\\s+(.+)$", RegexOption.IGNORE_CASE)
-    private val COUNT = Regex("([0-9][0-9,+]*)\\s+(results|件の結果|件)", RegexOption.IGNORE_CASE)
+    // v1.2.33 日本語の画面「発送元 日本」「発送元: 日本」「日本から」も
+    private val LOC = Regex("^(from\\s+|Located in\\s+|所在地[:：]?\\s*|発送元[:：]?\\s*|発送地[:：]?\\s*)(.+)$", RegexOption.IGNORE_CASE)
+    private val LOC_JA = Regex("^(.{1,20})から(発送|出品)?$")
+    private val COUNT = Regex("([0-9][0-9,+]*)\\s*(以上の)?\\s*(results|件以上の結果|件の結果|件以上|件)", RegexOption.IGNORE_CASE)
+
+    /** v1.2.34 出品からの時間（「5分前に出品」「3時間前に出品」「2日前に出品」「Listed 5m ago」「5 mins ago」） */
+    private val AGE_JA = Regex("([0-9]+)\\s*(秒|分|時間|日|週間|か月|ヶ月|カ月)\\s*前\\s*(に)?\\s*(出品|掲載|登録)?")
+    private val AGE_EN = Regex("(?:Listed\\s+)?([0-9]+)\\s*(s|sec|secs|m|min|mins|minutes?|h|hr|hrs|hours?|d|days?|w|weeks?)\\s+ago", RegexOption.IGNORE_CASE)
+    private val AGE_WORD = Regex("^(たった今|今|Just now)\\s*(出品)?$", RegexOption.IGNORE_CASE)
+    fun ageOf(t: String): Int {
+        if (AGE_WORD.matches(t.trim())) return 0
+        AGE_JA.find(t)?.let { m ->
+            if (!t.contains("出品") && !t.contains("掲載") && !t.contains("登録") && t.length > 12) return -1
+            val n = m.groupValues[1].toIntOrNull() ?: return -1
+            return when (m.groupValues[2]) { "秒" -> 0; "分" -> n; "時間" -> n * 60; "日" -> n * 1440; "週間" -> n * 10080; else -> n * 43200 }
+        }
+        AGE_EN.find(t)?.let { m ->
+            val n = m.groupValues[1].toIntOrNull() ?: return -1
+            val u = m.groupValues[2].lowercase()
+            return when { u.startsWith("s") -> 0; u.startsWith("m") -> n; u.startsWith("h") -> n * 60; u.startsWith("d") -> n * 1440; else -> n * 10080 }
+        }
+        return -1
+    }
 
     private class Cur {
+        var ageMin = -1
         var name = ""
         var currency = ""
         var amount = ""
@@ -67,7 +90,11 @@ object EbayParser {
         fun flush() {
             val c = cur
             cur = Cur()
-            if (c.amount.isEmpty()) return
+            if (c.amount.isEmpty()) {
+                // v1.2.34 商品ページへのリンクはあるのに値段が読めなかった物は「未取出」に残す（黙って捨てない）
+                if (c.id.isNotEmpty() && c.texts.isNotEmpty()) missed += "値段なし ID ${c.id} | " + c.texts.joinToString(" | ")
+                return
+            }
             cards++
             val joined = c.texts.joinToString(" | ")
             if (samples.size < 5) samples += joined
@@ -83,7 +110,9 @@ object EbayParser {
             if (c.soldDate.isNotEmpty() || c.soldRaw.isNotEmpty()) soldShown++
             val mark = listOfNotNull(if (c.soldRaw.isNotEmpty()) "売り切れ" else null, if (c.offer) "ベストオファー" else null).joinToString("・")
             items += Item(c.name, whole, mark, "", c.cond, hi, "", c.id,
-                c.currency, c.amount.replace(",", ""), c.ship, c.soldDate, c.loc, c.newListing)
+                c.currency, c.amount.replace(",", ""), c.ship, c.soldDate, c.loc,
+                // v1.2.35 新着は「○分前に出品」「○時間前に出品」だけで決める（New Listing の印では決めない）
+                c.ageMin in 0 until 1440, c.ageMin)
         }
 
         for (n in nodes) {
@@ -94,13 +123,21 @@ object EbayParser {
             COUNT.find(t)?.let { if (t.length <= 40) notes += it.value }
             if (t.length <= 60 && FEWER.containsMatchIn(t)) { flush(); fewer = true; continue }
             val link = n.press != "押せない"
-            // v1.2.20 リンクの行き先に /itm/数字 があれば商品ID
-            if (cur.id.isEmpty()) ITM.find(n.url)?.let { m -> if (link && (cur.name.isNotEmpty() || t.length >= 8)) cur.id = m.groupValues[1] }
+            // v1.2.34 商品ページへのリンク（ebay.com/itm/数字）を1件の始まりにする。別の商品IDのリンクが来たら前の商品を締める
+            val itmId = if (link) ITM.find(n.url)?.groupValues?.get(1) else null
+            if (itmId != null && itmId != cur.id) {
+                if (cur.id.isNotEmpty() || cur.amount.isNotEmpty()) flush()
+                cur.id = itmId
+            }
+            // v1.2.34 出品からの時間（「5分前に出品」等）
+            if (t.length <= 40) { val a = ageOf(t); if (a >= 0) { if (cur.ageMin < 0) cur.ageMin = a; cur.texts += t; continue } }
             // v1.2.20 値下げ交渉で売れた印（表示の値段と実際の売れた値段が違う事がある）
             if (t.length <= 40 && OFFER.containsMatchIn(t)) { cur.offer = true; cur.texts += t; continue }
             // v1.2.20 所在地（from Japan / Located in Japan）
             val lm = if (t.length <= 40) LOC.find(t) else null
             if (lm != null) { cur.loc = lm.groupValues[2].trim(); cur.texts += t; continue }
+            val lj = if (t.length <= 24 && !MONEY.containsMatchIn(t)) LOC_JA.find(t) else null
+            if (lj != null && Regex("日本|Japan|中国|China|アメリカ|米国|香港|台湾|韓国|イギリス|英国|ドイツ|フランス").containsMatchIn(lj.groupValues[1])) { cur.loc = lj.groupValues[1].trim(); cur.texts += t; continue }
 
             // 売れた日（新しい商品の始まり）
             val sd = if (t.length <= 40) SOLD_DATE.find(t) else null
@@ -143,13 +180,13 @@ object EbayParser {
             if (t.length <= 60) COND.find(t)?.let { if (cur.cond.isEmpty()) cur.cond = it.groupValues[1] }
             ID.find(t)?.let { cur.id = it.groupValues[2] }
             // v1.2.24「New Listing」だけの文字（次の商品の印）
-            if (t.length <= 16 && NEWL.matches(t)) { if (cur.amount.isNotEmpty()) flush(); cur.newListing = true; continue }
+            // v1.2.35 印の文字は読み飛ばすだけ（新着の判定にも、商品の区切りにも使わない。区切りは ebay.com/itm/ のリンク）
+            if (t.length <= 16 && NEWL.matches(t)) continue
             // 商品名（リンクの中の長めの文字）
             val nm0 = t.replace(NAME_JUNK, "").replace(NAME_JUNK, "").trim()
             if (link && nm0.length >= 8 && !NAV.matches(nm0) && !COND.matches(nm0)) {
-                if (cur.amount.isNotEmpty()) { flush(); ITM.find(n.url)?.let { cur.id = it.groupValues[1] } }
+                if (cur.amount.isNotEmpty() && (itmId == null || cur.name.isNotEmpty())) { flush(); ITM.find(n.url)?.let { cur.id = it.groupValues[1] } }
                 if (NOT_ITEM.matches(nm0)) cur.notItem = true
-                if (NEWL.containsMatchIn(t)) cur.newListing = true
                 if (cur.name.isEmpty() || nm0.length > cur.name.length && !cur.name.contains(nm0)) cur.name = nm0
             } else if (link && NOT_ITEM.matches(nm0)) {
                 if (cur.amount.isNotEmpty()) flush()

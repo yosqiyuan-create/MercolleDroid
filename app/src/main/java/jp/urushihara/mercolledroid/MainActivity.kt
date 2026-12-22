@@ -722,7 +722,7 @@ class MainActivity : Activity() {
         // v1.2.23 eBay は検索ワードを使わない（日本から出品された物を分類ごとに広く集める）
         if (word.isEmpty() && site != Site.EBAY) { Toast.makeText(this, "検索ワードを入れてください", Toast.LENGTH_SHORT).show(); return }
         if (Collector.running || Collector.waitingSold) { Toast.makeText(this, "収集中です", Toast.LENGTH_SHORT).show(); return }
-        val url = (if (site == Site.EBAY) ShopSites.ebayActiveUrl(ShopSites.ebaySoldUrl("", ShopSites.EBAY_CATS.first().first))
+        val url = (if (site == Site.EBAY) ShopSites.ebayActiveUrl(ShopSites.ebaySoldUrl("", ShopSites.EBAY_SUBS.first().first))
             else if (site != null && site.shop) ShopSites.url(site, word) else null) ?: url0.trim()
         if (url.isEmpty()) { Toast.makeText(this, "検索のURLがありません", Toast.LENGTH_SHORT).show(); return }
         val svc = ScrollService.instance

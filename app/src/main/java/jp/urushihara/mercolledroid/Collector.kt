@@ -178,6 +178,19 @@ object Collector {
         var maxPages = MAX_PAGES
         // v1.2.24 eBay の分類ごとの境目
         var catId = ""
+        /** v1.2.31 販売中：New Listing の印の無い物を境目より古いとみなすか（初回・前回から24時間以内） */
+        var newOnlyOld = true
+        var edgeText = ""
+        /** v1.2.32 測る：New Listing の印のある物（日本から）の数と、分類の打ち切り時刻 */
+        var newSeen = 0
+        var catDeadline = 0L
+        /** v1.2.33 測る：読み取れた商品（日本から・重複なし）、検索結果の全体の件数（画面の「◯件」）、1分類の上限 */
+        var readN = 0
+        var totalText = ""
+        /** v1.2.34 出品からの時間が読めた商品・読めなかった商品の数 */
+        var ageSeen = 0
+        var noAge = 0
+        var catLimit = 0
         /** 売れた物：この日より前に売れた物まで来たら止める（yyyy-MM-dd） */
         var soldEdge = ""
         /** 販売中：前回集めた商品ID（ここまで来たら止める）。初回（空）は「New Listing」の物だけ */
@@ -232,6 +245,8 @@ object Collector {
         CollectState.log("開始 ${site.label} $word${if (closed) " 落札相場" else ""}")
         url?.let { CollectState.log("URL $it") }
         svc.showCollectOverlay { stopReq = true }
+        svc.keepScreenOn(true)
+        CollectState.log("収集中は画面を消さない")
         Thread({ session(svc, c, stage) }, "collector").start()
     }
 
@@ -245,6 +260,7 @@ object Collector {
         CollectState.log("切り替え 手で売り切れに切り替えた")
         CollectState.log("アプリ ${front ?: "不明"} ${svc.appLabel(front)}")
         svc.showCollectOverlay { stopReq = true }
+        svc.keepScreenOn(true)
         Thread({ session(svc, c, Stage.SOLD) }, "collector").start()
     }
 
@@ -282,6 +298,7 @@ object Collector {
                     waitingSold = true
                     CollectState.log("切り替え待ち 売り切れに切り替えて収集開始を押す")
                     svc.removeOverlay()
+                    svc.keepScreenOn(false)
                     svc.showWaitOverlay(
                         "売り切れに切り替えてから、\n収集開始を押してください",
                         { start(svc) },
@@ -296,6 +313,8 @@ object Collector {
         } finally {
             running = false
             if (!waiting) {
+                // v1.2.31 止めた時・終わった時は画面を消さない設定を元に戻す
+                try { svc.keepScreenOn(false); CollectState.log("画面を消さない設定を元に戻した") } catch (_: Throwable) {}
                 // ここで何が起きても、結果画面とログを出してこのアプリへ戻る（v1.2.2）
                 finishUp(svc, reasonLabel(reason))
                 try { svc.removeOverlay() } catch (_: Throwable) {}
@@ -455,6 +474,30 @@ object Collector {
     private fun sig(rr: ScrollService.ReadResult): Int =
         rr.nodes.filter { it.visible }.joinToString("\u0001") { it.text + "@" + it.top }.hashCode()
 
+    // ---------- v1.2.36 eBay：画面に見えている物だけで集める（Chrome は画面の外の商品も裏の文字に出すため） ----------
+    @Volatile private var screenH = 0
+    private val ITM_ID = Regex("/itm/(?:[^/?#]+/)?([0-9]{9,14})")
+    /** 画面の中に見えている部品だけ */
+    private fun onScreen(rr: ScrollService.ReadResult): ScrollService.ReadResult {
+        val h = if (screenH > 0) screenH else Int.MAX_VALUE
+        return ScrollService.ReadResult(rr.windows, rr.nodes.filter { it.visible && it.bottom > 0 && it.top < h && it.bottom > it.top }, rr.hitMax)
+    }
+    /** 画面に見えている商品ページへのリンク（商品ID → 一番上の縦位置） */
+    private fun itmTops(rr: ScrollService.ReadResult): Map<String, Int> {
+        val m = HashMap<String, Int>()
+        onScreen(rr).nodes.forEach { n -> ITM_ID.find(n.url)?.groupValues?.get(1)?.let { id -> m[id] = minOf(m[id] ?: Int.MAX_VALUE, n.top) } }
+        return m
+    }
+    /** 画面が実際に動いたか：同じ商品の縦位置が動いた、または見えている商品が入れ替わった。動いた量（ピクセル）を返す。動いていなければ 0 */
+    private fun screenShift(a: Map<String, Int>, b: Map<String, Int>): Int {
+        val common = a.keys intersect b.keys
+        if (common.isNotEmpty()) {
+            val d = common.map { kotlin.math.abs(a[it]!! - b[it]!!) }.sorted()[common.size / 2]
+            return if (d >= 8) d else 0
+        }
+        return if (a.isNotEmpty() && b.isNotEmpty()) 1 else 0
+    }
+
     private fun visibleCount(rr: ScrollService.ReadResult) = rr.nodes.count { it.visible }
 
     /**
@@ -500,7 +543,7 @@ object Collector {
 
     /** まだ取っていない商品の数（スクロールで新しい商品が出たかを見る） */
     private fun unseen(rr: ScrollService.ReadResult, site: Site, closed: Boolean, seen: Set<String>): Int =
-        CollectParser.parse(rr.nodes, site, closed).items.map { it.key }.distinct().count { it !in seen }
+        CollectParser.parse((if (site == Site.EBAY) onScreen(rr) else rr).nodes, site, closed).items.map { it.key }.distinct().count { it !in seen }
 
     // ---------- v1.2.17 お店のサイト ----------
     /** 最初の画面の裏の文字（1行1つ：種類・押せるか・カード番号・文字）。読み取りの形を確かめる用。端末の中のログだけ */
@@ -545,96 +588,86 @@ object Collector {
     private fun runEbay(svc: ScrollService, c: Ctx): String {
         ebayKnown = loadEbayKnown(svc)
         ebayScreenLogged = false
-        CollectState.log("eBay 前に集めた売れた物 ${ebayKnown.size}件（商品IDで重複を除く）")
-        CollectState.log("eBay ログインはしない（メールアドレス・パスワードは入れない・覚えない・自動ログインもしない）")
-        if (c.word.isNotBlank() && !c.word.startsWith("(eBay")) {
-            prepareEbayCat(svc, c, "word:" + c.word)
-            val ra = ebayOpenPhase(svc, c, "word:" + c.word, Stage.ON_SALE, c.word)
-            if (ebayFatal(ra)) { finishEbayCat(svc, c, ra, ""); return ra }
-            val rs = if (ra == "ログイン画面" || ra == "分類ページ") "" else ebayOpenPhase(svc, c, "word:" + c.word, Stage.SOLD, c.word)
-            finishEbayCat(svc, c, ra, rs)
-            return if (ebayFatal(rs)) rs else ra
-        }
-        // v1.2.24 漆原さん指定：分類は狭めず全部を順番に回る
-        val cats = ShopSites.EBAY_CATS
-        CollectState.log("eBay 検索ワードなし・日本から出品・${cats.size}分類を順番に（${cats.joinToString("、") { it.second }}）")
-        CollectState.log("eBay 分類ごとに 販売中（新しく出た順）→ 売れた物（売れた日の新しい順）。集めるのは検索結果ページ（ebay.com/sch/）だけ。分類ページ（ebay.com/b/）では集めない")
+        CollectState.log("eBay 測る版：代表の分類だけで、直近24時間の新着の件数と、集めるのにかかる時間を測る")
+        CollectState.log("eBay 販売中の新着だけ集める（新しく出た順。「○分前に出品」「○時間前に出品」で24時間以内か判定。「○日前に出品」など24時間より古い物が${KNOWN_STOP}件続けて出たら、その分類は終わり）。売れた物は開かない")
+        CollectState.log("eBay ログインはしない（メールアドレス・パスワードは入れない・覚えない・自動ログインもしない）。ログイン画面が出たら止める")
+        // v1.2.32 代表の分類（下の分類。順番に回る）
+        val subs = MEASURE_CATS.mapNotNull { id -> ShopSites.EBAY_SUBS.firstOrNull { it.first == id } }
+        CollectState.log("eBay 検索ワードなし・日本から出品・検索結果ページ（ebay.com/sch/）だけ・代表の下の分類 ${subs.size}個を順番に（${subs.joinToString("、") { "${it.third} > ${it.second}" }}）")
+        CollectState.log("eBay 1つの分類は${MEASURE_LIMIT}件で打ち切る（打ち切った時はログに出す）")
         ebayForm = 0
-        var soldLoginRun = 0
-        var activeLoginRun = 0
-        var soldOff = false
-        for ((i, cat) in cats.withIndex()) {
-            if (stopReq) return "止める"
-            if (i > 0) {
-                val w = rl(25_000, 90_000)
-                CollectState.log("次の分類まで${w / 1000}秒")
-                sleepUnlessStopped(w)
+        val results = ArrayList<String>()
+        var totalMs = 0L
+        var totalNew = 0
+        var measured = 0
+        try {
+            for ((n, cat) in subs.withIndex()) {
                 if (stopReq) return "止める"
-            }
-            c.cat = cat.second
-            prepareEbayCat(svc, c, cat.first)
-            CollectState.log("分類 ${i + 1}/${cats.size} ${cat.second}（${if (c.firstRun) "初回：直近24時間分（売れた日 ${c.soldEdge} 以降・販売中は New Listing）" else "前回の境目：売れた日 ${c.soldEdge} より前・販売中は前に集めた商品"}まで）")
-            // 販売中
-            val ra = ebayOpenPhase(svc, c, cat.first, Stage.ON_SALE, "")
-            if (ebayFatal(ra)) { finishEbayCat(svc, c, ra, ""); return ra }
-            var rs = ""
-            if (ra == "ログイン画面") {
-                activeLoginRun++
-                CollectState.log("分類 ${cat.second} 販売中でログイン画面が出たので、この分類は止めた（ログインしない・開き直さない）。次の分類へ")
-            } else activeLoginRun = 0
-            if (ra == "分類ページ" || ra == "URL確認できず") CollectState.log("分類 ${cat.second} 検索結果ページ（/sch/）が開けなかったので、この分類は止めた（成功扱いにしない）。次の分類へ")
-            // 売れた物（販売中が検索結果ページで開けた時だけ）
-            val activeOk = ra != "ログイン画面" && ra != "分類ページ" && ra != "URL確認できず" && ra != "日本に絞れず"
-            if (activeOk && !stopReq) {
-                if (soldOff) {
-                    rs = "売れた物は開かない"
-                    CollectState.log("分類 ${cat.second} 売れた物は開かない（前の分類で続けてログイン画面が出たため。今回はもう開き直さない）")
-                } else {
-                    stopReq = false
-                    CollectState.log("切り替え 売れた物へ")
-                    sleepUnlessStopped(rl(6_000, 18_000))
+                if (n > 0) {
+                    val w = rl(25_000, 90_000)
+                    CollectState.log("次の分類まで${w / 1000}秒")
+                    sleepUnlessStopped(w)
                     if (stopReq) return "止める"
-                    rs = ebayOpenPhase(svc, c, cat.first, Stage.SOLD, "")
-                    if (ebayFatal(rs)) { finishEbayCat(svc, c, ra, rs); return rs }
-                    if (rs == "ログイン画面") {
-                        soldLoginRun++
-                        CollectState.log("分類 ${cat.second} 売れた物でログイン画面が出たので、この分類は止めた（ログインしない・開き直さない）。次の分類へ")
-                        if (soldLoginRun >= 2) {
-                            soldOff = true
-                            CollectState.log("eBay 売れた物で${soldLoginRun}分類続けてログイン画面が出たので、残りの分類は売れた物を開かず販売中だけ集める（繰り返し開かないため）")
-                        }
-                    } else soldLoginRun = 0
                 }
+                c.cat = "${cat.third} > ${cat.second}"
+                prepareEbayCat(svc, c, cat.first)
+                CollectState.log("分類 ${n + 1}/${subs.size} ${c.cat}（番号 ${cat.first}。直近24時間の新着まで）")
+                val t0 = System.currentTimeMillis()
+                c.catLimit = MEASURE_LIMIT
+                val ra = ebayOpenPhase(svc, c, cat.first, Stage.ON_SALE, "")
+                c.catLimit = 0
+                val ms = System.currentTimeMillis() - t0
+                val line = "${c.cat}\t全体${c.totalText.ifEmpty { "不明" }}\t読めた${c.readN}件\t新着を集めた${c.activeN}件\t${fmtMin(ms)}\t${reasonLabel(ra)}"
+                CollectState.log("測った ${c.cat} 全体の件数 ${c.totalText.ifEmpty { "不明（画面に件数の表示なし）" }}")
+                CollectState.log("測った ${c.cat} 読めた商品 ${c.readN}件（うち24時間より古い物 ${c.outside}件・日本以外 ${c.foreign}件）")
+                CollectState.log("測った ${c.cat} 集めた件数（新着） ${c.activeN}件")
+                CollectState.log("測った ${c.cat} 古くて集めなかった件数（24時間より古い物） ${c.outside}件・出品からの時間が読めず集めなかった件数 ${c.noAge}件")
+                CollectState.log("測った ${c.cat} かかった時間 ${fmtMin(ms)}")
+                CollectState.log("測った ${c.cat} 終わった理由 ${reasonLabel(ra)}")
+                results += line
+                if (ra.startsWith("前回分") || ra.startsWith("最後") || ra == "件数上限") { totalMs += ms; totalNew += c.activeN; measured++ }
+                if (ebayFatal(ra)) return ra
+                if (ra == "ログイン画面") {
+                    CollectState.log("eBay ログイン画面が出たので止めた（ログインはしない・開き直さない）")
+                    return "ログイン画面"
+                }
+                if (n == 0) {
+                    val ng = ArrayList<String>()
+                    if (ra == "分類ページ" || ra == "URL確認できず" || ra == "最上位カテゴリ") ng += "検索結果ページで集められない（${reasonLabel(ra)}）"
+                    if (ra == "日本に絞れず") ng += "日本に絞れているか確かめられない"
+                    if (ra == "裏文字に商品名なし") ng += "画面に商品が無い"
+                    if (c.noId > 0) ng += "商品IDなしが${c.noId}件"
+                    CollectState.log("確かめ ${c.cat} 最終のアドレス ${lastEbayUrl.ifEmpty { "(読めず)" }} → ${if (ng.isEmpty()) "合格。残りの分類を測る" else "不合格（" + ng.joinToString("・") + "）"}")
+                    if (ng.isNotEmpty()) return "確かめ不合格: " + ng.joinToString("・")
+                }
+                stopReq = false
             }
-            finishEbayCat(svc, c, ra, rs)
-            // 販売中で続けてログイン画面が出たら、eBay 全体を止める（繰り返し開かない）
-            if (activeLoginRun >= 2) {
-                CollectState.log("eBay 販売中でも${activeLoginRun}分類続けてログイン画面が出たので、eBay の収集を止めた（ログインはしない・開き直さない）")
-                return "ログイン画面"
+            return "最後(全分類)"
+        } finally {
+            CollectState.log("測った結果まとめ（分類・全体の件数・読めた件数・新着を集めた件数・かかった時間・終わった理由）")
+            results.forEach { CollectState.log("まとめ $it") }
+            if (measured > 0) {
+                val avg = totalMs / measured
+                CollectState.log("まとめ 測れた${measured}分類の平均 新着を集めた${totalNew / measured}件・${fmtMin(avg)}（分類の間の待ち時間は含まない。${MEASURE_LIMIT}件で打ち切った分類は本当はもっと多い）")
+                CollectState.log("まとめ 参考：434分類をこの平均で回ると ${fmtMin(avg * 434 + 57_500L * 433)}（分類の間の待ち 平均約1分を含む）")
             }
-            // v1.2.26 最初の分類（Collectibles）で確かめる。v1.2.29：販売中は必ず、売れた物はログイン画面で取れなかった時は確かめない
-            if (i == 0) {
-                val ng = ArrayList<String>()
-                if (ra == "分類ページ" || ra == "URL確認できず") ng += "検索結果ページ（/sch/）が開けない（${reasonLabel(ra)}）"
-                if (ra == "日本に絞れず") ng += "日本に絞れているか確かめられない"
-                if (ra == "ログイン画面") ng += "販売中でログイン画面が出た"
-                if (c.activeN == 0 && ng.isEmpty()) ng += "販売中が0件"
-                if (c.foreign > 0) ng += "日本以外の所在地が${c.foreign}件混ざった"
-                if (c.noLoc > 0) ng += "所在地なしが${c.noLoc}件"
-                if (c.soldN > 0 && c.soldWithDate < c.soldN) ng += "売れた日が読めない売れた物が${c.soldN - c.soldWithDate}件"
-                if (c.noId > 0) ng += "商品IDなしが${c.noId}件"
-                val soldNote = if (rs == "ログイン画面") "売れた物はログイン画面で取れず（確かめは販売中だけ）" else "売れた物${c.soldN}件（売れた日あり${c.soldWithDate}）"
-                CollectState.log("確かめ ${cat.second}：$soldNote 販売中${c.activeN}件 所在地なし${c.noLoc} 日本以外${c.foreign} 商品IDなし${c.noId} → ${if (ng.isEmpty()) "合格。残りの分類を順番に回る" else "不合格（" + ng.joinToString("・") + "）"}")
-                if (ng.isNotEmpty()) return "確かめ不合格: " + ng.joinToString("・")
-            }
-            if (ra == "日本に絞れず") CollectState.log("分類 ${cat.second} は日本に絞れないので集めずに次の分類へ")
-            stopReq = false
         }
-        return "最後(全分類)"
     }
 
+    /** v1.2.32 測る代表の下の分類（Collectibles > Advertising は確かめ済みなので最初） */
+    private val MEASURE_CATS = listOf("34", "2536", "246", "139973", "69323", "260324")
+    private const val MEASURE_LIMIT = 100
+    private fun fmtMin(ms: Long): String { val s = ms / 1000; return if (s >= 3600) "${s / 3600}時間${s % 3600 / 60}分${s % 60}秒" else "${s / 60}分${s % 60}秒" }
+
+    /** v1.2.30 下の分類をどこまで回ったか（files/ebay/next.txt。次はこの番号から） */
+    private fun nextFile(c: Context) = File(File(c.filesDir, "ebay").apply { mkdirs() }, "next.txt")
+    private fun loadEbayNext(c: Context): Int = try { nextFile(c).readText().trim().toInt() } catch (_: Throwable) { 1 }
+    private fun saveEbayNext(c: Context, i: Int) { try { nextFile(c).writeText(i.toString()) } catch (_: Throwable) {} }
+    /** v1.2.30 最後に開いた検索の最終のアドレス（アドレス欄） */
+    @Volatile private var lastEbayUrl = ""
+
     /** v1.2.29 eBay を止める理由（ここで eBay 全体を止める物） */
-    private fun ebayFatal(r: String) = r == "止める" || r.startsWith("エラー") || r.startsWith("確認画面") || r == "通信なし"
+    private fun ebayFatal(r: String) = r == "止める" || r.startsWith("エラー") || r.startsWith("確認画面") || r == "通信なし" || r == "窓を閉じられず"
 
     /** v1.2.29 うまく開けた検索結果の形（次の分類はこの形から試す） */
     @Volatile private var ebayForm = 0
@@ -665,6 +698,8 @@ object Collector {
             c.curUrl = u
             c.loginStage = null
             last = runPhase(svc, c, stage)
+            lastEbayUrl = svc.chromeUrl()
+            CollectState.log("分類 ${c.cat} ${stage.label} 最終のアドレス ${lastEbayUrl.ifEmpty { "(読めず)" }}")
             if (last != "分類ページ") { if (last != "URL確認できず") ebayForm = form; break }
             CollectState.log("分類 ${c.cat} ${stage.label} 分類ページへ飛ばされた（形${form + 1}/$n）${if (k + 1 < n) "。別の形の検索結果ページを開く" else "。どの形も分類ページになった"}")
         }
@@ -682,44 +717,37 @@ object Collector {
         val st = loadCats(svc).optJSONObject(id)
         c.catId = id
         c.maxPages = MAX_PAGES
-        // v1.2.29 販売中と売れた物の境目は別々（片方だけ集まった時も、もう片方は前回の境目のまま）
-        val soldEdge0 = st?.optString("soldEdge")?.takeIf { it.isNotEmpty() }
-        c.soldEdge = soldEdge0 ?: SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(System.currentTimeMillis() - 24 * 3600_000L))
+        // v1.2.31 販売中の境目＝前回この分類を最後まで集めた時の開始日時。初めては直近24時間
+        val edge = st?.optLong("activeEdge", 0L) ?: 0L
         c.activeKnown = try { activeFile(svc, id).takeIf { it.exists() }?.readLines()?.filter { it.isNotBlank() }?.toHashSet() } catch (_: Throwable) { null } ?: emptySet()
-        c.firstRun = c.activeKnown.isEmpty()
+        c.firstRun = edge <= 0L
+        val gap = CollectState.startedAt - edge
+        // v1.2.35 新着は「○分前に出品」「○時間前に出品」で24時間以内か判定する
+        c.newOnlyOld = c.firstRun || gap <= 24 * 3600_000L
+        val f = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.JAPAN)
+        c.edgeText = if (c.firstRun) "初回：直近24時間に出た物（「○分前に出品」「○時間前に出品」）"
+            else "前回の境目 ${f.format(Date(edge))}（前回集めた商品が出たら終わり）"
         c.activeNew.clear(); c.soldOldest = ""; c.soldN = 0; c.activeN = 0; c.outside = 0
-        c.soldWithDate = 0; c.noId = 0; c.noLoc = 0; c.foreign = 0
-        if (st != null) CollectState.log("分類 ${c.cat.ifEmpty { id }} 前回 ${st.optString("lastRunText")} 一番古い売れた日 ${st.optString("oldest").ifEmpty { "なし" }}")
-        if (soldEdge0 == null) CollectState.log("分類 ${c.cat.ifEmpty { id }} 売れた物は初回（直近24時間分）")
+        c.soldWithDate = 0; c.noId = 0; c.noLoc = 0; c.foreign = 0; c.newSeen = 0; c.readN = 0; c.totalText = ""; c.ageSeen = 0; c.noAge = 0
     }
 
-    /**
-     * 分類の終わり：件数・一番古い日時・止めた理由をログに1行ずつ。
-     * 販売中・売れた物それぞれ、最後まで（前回分まで）来た時だけ境目を進める（途中で止まった時は次回また同じ境目から）
-     */
-    private fun finishEbayCat(svc: ScrollService, c: Ctx, ra: String, rs: String) {
+    /** 分類の終わり：集めた件数と終わった理由をログに1行ずつ。最後（境目）まで来た時だけ境目を進める */
+    private fun finishEbayCat(svc: ScrollService, c: Ctx, ra: String) {
         val name = c.cat.ifEmpty { c.catId }
-        CollectState.log("分類 $name 販売中 ${c.activeN}件 止まった理由 ${reasonLabel(ra)}")
-        CollectState.log("分類 $name 売れた物 ${c.soldN}件 一番古い売れた日 ${c.soldOldest.ifEmpty { "なし" }} 止まった理由 ${if (rs.isEmpty()) "開いていない（販売中で止まったため）" else reasonLabel(rs)}")
-        CollectState.log("分類 $name 境目より古く集めなかった物 ${c.outside}件")
-        val okA = ra.startsWith("最後") || ra.startsWith("前回分")
-        val okS = rs.startsWith("最後") || rs.startsWith("前回分")
-        if (!okA) CollectState.log("分類 $name 販売中の境目は進めない（途中で止まったため。次回も前回の境目まで集める）")
-        if (!okS) CollectState.log("分類 $name 売れた物の境目は進めない（途中で止まったため。次回も前回の境目まで集める）")
-        if (!okA && !okS) return
+        CollectState.log("分類 $name 販売中 ${c.activeN}件 終わった理由 ${reasonLabel(ra)}")
+        if (c.outside > 0) CollectState.log("分類 $name 境目より古く集めなかった物 ${c.outside}件")
+        val ok = ra.startsWith("最後") || ra.startsWith("前回分")
+        if (!ok) { CollectState.log("分類 $name 境目は進めない（途中で止まったため。次回も前回の境目まで集める）"); return }
         try {
             val all = loadCats(svc)
-            val runDay = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(CollectState.startedAt))
             val o = all.optJSONObject(c.catId) ?: org.json.JSONObject()
-            if (okS) o.put("soldEdge", runDay).put("oldest", c.soldOldest)
-            o.put("lastRun", CollectState.startedAt)
+            o.put("activeEdge", CollectState.startedAt)
+                .put("lastRun", CollectState.startedAt)
                 .put("lastRunText", SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.JAPAN).format(Date(CollectState.startedAt)))
             all.put(c.catId, o)
             catsFile(svc).writeText(all.toString())
-            if (okA) {
-                val keep = (c.activeNew + c.activeKnown).distinct().take(5000)
-                activeFile(svc, c.catId).writeText(keep.joinToString("\n") + "\n")
-            }
+            val keep = (c.activeNew + c.activeKnown).distinct().take(5000)
+            activeFile(svc, c.catId).writeText(keep.joinToString("\n") + "\n")
         } catch (t: Throwable) {
             CollectState.log("分類 境目の保存エラー ${t.javaClass.simpleName}: ${t.message ?: ""}")
         }
@@ -794,8 +822,49 @@ object Collector {
     // v1.2.29 ネットにつながっていない画面（Chrome のエラー画面）。出たら止める
     private val OFFLINE_TEXT = Regex("インターネットに接続されていません|インターネット接続がありません|オフラインです|ネットワークに接続|このサイトにアクセスできません|" +
         "No internet|You.re offline|You are offline|This site can.t be reached|ERR_INTERNET_DISCONNECTED|ERR_NAME_NOT_RESOLVED|ERR_NETWORK_CHANGED|ERR_CONNECTION_[A-Z_]+|ERR_TIMED_OUT|ERR_ADDRESS_UNREACHABLE|DNS_PROBE_[A-Z_]+", RegexOption.IGNORE_CASE)
+    /** v1.2.34 画面の裏の文字にある eBay 商品ページへのリンク（/itm/数字）の数（商品IDで重複なし） */
+    private fun itmLinks(rr: ScrollService.ReadResult): Int =
+        rr.nodes.mapNotNull { Regex("/itm/(?:[^/?#]+/)?([0-9]{9,14})").find(it.url)?.groupValues?.get(1) }.toSet().size
+
     private fun offlineShown(rr: ScrollService.ReadResult): String? =
         rr.nodes.firstOrNull { it.text.length <= 120 && OFFLINE_TEXT.containsMatchIn(it.text) }?.text?.trim()
+
+    // v1.2.30 eBay の「お届け先は530-0041ですか？」等の確認の窓（郵便番号は入れない。閉じるだけ）
+    private val SHIP_DLG = Regex("お届け先は|お届け先の(郵便番号|住所)|郵便番号を(入力|確認)|配送先は|Ship(ping)? to [0-9]{3}-?[0-9]{4}|Deliver(ing)? to [0-9]{3}-?[0-9]{4}|Is this your (ZIP|postal)|Update your (ZIP|location|delivery)", RegexOption.IGNORE_CASE)
+    private val CLOSE_BTN = Regex("^(閉じる|×|✕|✖|X|Close|Close dialog|Dismiss|いいえ|No|No thanks|Not now|キャンセル|Cancel|後で|スキップ|Skip)$|閉じる|Close", RegexOption.IGNORE_CASE)
+    private val NO_PRESS_IN_DLG = Regex("適用|更新|保存|確定|はい|Yes|Apply|Update|Save|Done|Confirm|Continue|続ける|郵便番号|ZIP|postal|Sign in|ログイン", RegexOption.IGNORE_CASE)
+    private var shipDlgTries = 0
+
+    /** 0＝窓なし、1＝閉じた、2＝閉じられない（止める） */
+    private fun dismissShipDialog(svc: ScrollService, rr: ScrollService.ReadResult): Int {
+        val t = rr.nodes.firstOrNull { it.text.length <= 120 && SHIP_DLG.containsMatchIn(CollectParser.clean(it.text)) }?.text?.trim() ?: run { shipDlgTries = 0; return 0 }
+        CollectState.log("eBay お届け先の確認の窓が出た「$t」（郵便番号は入れない。閉じてから集める）")
+        if (shipDlgTries >= 2) {
+            CollectState.log("eBay お届け先の確認の窓を2回閉じても消えないので止めた")
+            return 2
+        }
+        shipDlgTries++
+        sleepUnlessStopped(rl(1200, 3000))
+        val list = svc.clickables()
+        val btn = list.filter { k ->
+            val a = CollectParser.clean(k.all).trim()
+            k.visible && k.right > k.left && k.bottom > k.top && a.length <= 30 && CLOSE_BTN.containsMatchIn(a) && !NO_PRESS_IN_DLG.containsMatchIn(a)
+        }.sortedBy { it.top }.firstOrNull()
+        if (btn == null) {
+            CollectState.log("eBay お届け先の確認の窓の「閉じる」が見つからないので止めた")
+            logClickables(list, "eBay 確認の窓")
+            return 2
+        }
+        val ok = svc.clickClk(btn)
+        CollectState.log("eBay お届け先の確認の窓を閉じた ${btn.describe()} ${svc.lastTapDesc}${if (ok) "" else " (押せず)"}")
+        sleepUnlessStopped(rl(1500, 3500))
+        return 1
+    }
+
+    // v1.2.30 一番上の分類のままでは eBay が出さない（「最上位カテゴリを見ることはできません」）
+    private val TOP_CAT = Regex("最上位カテゴリ|top.level categor", RegexOption.IGNORE_CASE)
+    private fun topCatShown(rr: ScrollService.ReadResult): String? =
+        rr.nodes.firstOrNull { it.text.length <= 200 && TOP_CAT.containsMatchIn(it.text) }?.text?.trim()
 
     private fun loginShown(svc: ScrollService, rr: ScrollService.ReadResult): String? {
         val ub = svc.chromeUrl()
@@ -914,6 +983,7 @@ object Collector {
 
     /** 1回分（販売中・売り切れ・1回だけ）を集める。止まった理由を返す */
     private fun runPhase(svc: ScrollService, c: Ctx, stage: Stage): String {
+        screenH = try { svc.screenSize().second } catch (_: Throwable) { 0 }
         val site = c.site
         val closed = c.closed
         val seen = c.seen
@@ -938,6 +1008,9 @@ object Collector {
             // v1.2.20 eBay の売れた物：前の収集で集めた商品が続けて出た数（KNOWN_STOP 件で「前回分に到達」）
             var knownRun = 0
             var reachedPrev = false
+            // v1.2.34 eBay：出品からの時間が読めない商品が続いた数
+            var noAgeRun = 0
+            var noAgeStop = false
             var preferred = 0
             val t0 = System.currentTimeMillis()
             var rr = svc.readNodes(READ_MAX_NODES)
@@ -948,6 +1021,11 @@ object Collector {
                 offlineShown(rr)?.let {
                     CollectState.log("eBay ネットにつながっていない画面が出たので止めた（${stage.label}の最初の画面）「$it」 アドレス欄 ${svc.chromeUrl().ifEmpty { "(読めず)" }}")
                     reason = "通信なし"; return@run
+                }
+                // v1.2.30 「お届け先は○○ですか？」の窓は閉じてから集める（郵便番号は入れない）
+                when (dismissShipDialog(svc, rr)) {
+                    1 -> rr = svc.readNodes(READ_MAX_NODES)
+                    2 -> { reason = "窓を閉じられず"; return@run }
                 }
                 loginShown(svc, rr)?.let {
                     CollectState.log("eBay ログイン画面が出た（${stage.label.ifEmpty { "1回" }}の最初の画面。ログインはしない）$it")
@@ -965,6 +1043,10 @@ object Collector {
                     reason = "URL確認できず"; return@run
                 }
                 CollectState.log("eBay 検索結果の形（/sch/）で集める 最終表示URL $ub")
+                topCatShown(rr)?.let {
+                    CollectState.log("eBay 「$it」と出た（上の分類のままでは集められない。この分類は止める）最終表示URL $ub")
+                    reason = "最上位カテゴリ"; return@run
+                }
             }
             // v1.2.17 お店のサイト：最初の画面の裏の文字をログに出し、商品名と値段の組が取れなければそのサイトは止める
             // v1.2.21 メルカリ・ラクマ（Web）も同じ
@@ -999,6 +1081,11 @@ object Collector {
                     val filterText = rr.nodes.map { CollectParser.clean(it.text) }.firstOrNull { it.length <= 80 && JP_FILTER.containsMatchIn(it) }
                     CollectState.log("eBay 所在地 表示あり${withLoc.size}件（日本$jpLoc 他${withLoc.size - jpLoc}） / 取出${pr0.items.size}件 / 日本の絞り込み表示 ${filterText?.let { "「$it」" } ?: "なし"}")
                     withLoc.map { it.loc }.distinct().take(5).forEach { CollectState.log("eBay 所在地の例 $it") }
+                    if (stage == Stage.ON_SALE) CollectState.log("eBay 出品からの時間が読めた ${pr0.items.count { it.ageMin >= 0 }}件（24時間以内 ${pr0.items.count { it.ageMin in 0 until 1440 }}件） / 取出${pr0.items.size}件 / 商品ページへのリンク ${itmLinks(rr)}個")
+                    c.totalText = pr0.notes.firstOrNull { Regex("[0-9]").containsMatchIn(it) } ?: ""
+                    CollectState.log("eBay 全体の件数 ${c.totalText.ifEmpty { "(画面に件数の表示が見つからない)" }}")
+                    pr0.items.take(3).forEach { CollectState.log("eBay 取出の例 ID ${it.id.ifEmpty { "なし" }} 「${it.name.take(60)}」 ${it.currency} ${it.amount} 送料 ${it.ship.ifEmpty { "なし" }} 発送元 ${it.loc.ifEmpty { "なし" }} 出品から ${if (it.ageMin >= 0) "${it.ageMin}分" else "読めず"}") }
+                    pr0.samples.take(3).forEach { CollectState.log("eBay カードの文字 ${it.take(200)}") }
                     val ok = (withLoc.size * 2 >= pr0.items.size && jpLoc * 2 >= withLoc.size) || filterText != null || urlJapan
                     if (!ok) {
                         CollectState.log("eBay 日本に絞れているか確かめられないので、この分類は集めない（商品の所在地の表示も、日本に絞った表示も裏の文字に無い）")
@@ -1013,6 +1100,11 @@ object Collector {
                 round++
                 // v1.2.11 エラー・確認画面（ログイン確認、アクセス制限など）が出たら、その場で止まる（やり直さない）
                 blockedText(rr.nodes)?.let { reason = "確認画面: $it"; CollectState.log("確認画面 「$it」"); return@run }
+                if (site == Site.EBAY) {
+                    val d = dismissShipDialog(svc, rr)
+                    if (d == 2) { reason = "窓を閉じられず"; return@run }
+                    if (d == 1) rr = svc.readNodes(READ_MAX_NODES)
+                }
                 if (site == Site.EBAY) offlineShown(rr)?.let {
                     CollectState.log("eBay ネットにつながっていない画面が出たので止めた（${stage.label}の${page}ページ目の途中）「$it」")
                     reason = "通信なし"; return@run
@@ -1022,7 +1114,9 @@ object Collector {
                     c.loginStage = stage
                     reason = "ログイン画面"; return@run
                 }
-                val pr = CollectParser.parse(rr.nodes, site, closed)
+                // v1.2.36 eBay は画面に見えている商品だけを取る（スクロールして出てきた物を集める）
+                val pr = CollectParser.parse(if (site == Site.EBAY) onScreen(rr).nodes else rr.nodes, site, closed)
+                if (site == Site.EBAY && round <= 2) CollectState.log("eBay 画面に見えている商品 ${itmTops(rr).size}件（裏の文字の商品 ${itmLinks(rr)}件。見えている物だけ集める）")
 
                 // 同じ読みの中で同じ物が何個あるか。前の読みにも同じ数あれば、同じ物を読み直しただけ
                 val cur = LinkedHashMap<String, MutableList<Item>>()
@@ -1038,16 +1132,27 @@ object Collector {
                         val e = list.first()
                         // v1.2.20 所在地が日本以外と出ている物は日本分にしない（除外）
                         if (e.loc.isNotEmpty() && !JAPAN.containsMatchIn(e.loc)) { if (excludedKeys.add("foreign\t$k")) c.foreign++; continue }
-                        // v1.2.27「終了した物」から取る時は、売れた印（Sold 日付）のある物だけ
+                        if (k !in seen) c.readN++
                         // v1.2.24 境目より古い物（売れた物＝前回の境目の日より前・前に集めた商品ID、販売中＝前に集めた商品ID・初回は New Listing でない物）は
                         // 集めず、続けて出たら「境目に到達」で止める
                         val old = when (stage) {
                             Stage.SOLD -> k in ebayKnown || (e.soldDate.isNotEmpty() && c.soldEdge.isNotEmpty() && e.soldDate < c.soldEdge)
-                            Stage.ON_SALE -> if (c.firstRun) !e.newListing else k in c.activeKnown
+                            // v1.2.34 測る版：「○分前に出品」「○時間前に出品」で24時間以内か判定（New Listing の印では判定しない）
+                            Stage.ON_SALE -> e.ageMin >= 1440
                             else -> false
                         }
+                        // v1.2.34 出品からの時間が読めない物は集めない（新着か分からないため）。続いたら理由を出して終える
+                        if (stage == Stage.ON_SALE && !old && e.ageMin < 0) {
+                            if (seen.add(k)) {
+                                c.noAge++; noAgeRun++
+                                if (c.noAge <= 3) CollectState.log("eBay 出品からの時間が読めない商品 ID ${e.id.ifEmpty { "なし" }} 「${e.name.take(50)}」")
+                            } else nDup += extra
+                            if (noAgeRun >= 20) noAgeStop = true
+                            continue
+                        }
+                        if (stage == Stage.ON_SALE && e.ageMin >= 0) { c.ageSeen++; noAgeRun = 0 }
                         if (old) {
-                            if (seen.add(k)) { knownRun++; c.outside++ } else nDup += extra
+                            if (seen.add(k)) { knownRun++; c.outside++; if (stage == Stage.ON_SALE && c.outside <= 3) CollectState.log("eBay 24時間より古い物 ID ${e.id.ifEmpty { "なし" }} 出品から${if (e.ageMin >= 0) "${e.ageMin / 60}時間" else "不明"}") } else nDup += extra
                             if (knownRun >= KNOWN_STOP) reachedPrev = true
                             continue
                         }
@@ -1063,7 +1168,7 @@ object Collector {
                             val d = it.soldDate.ifEmpty { today() }
                             if (c.soldOldest.isEmpty() || d < c.soldOldest) c.soldOldest = d
                         }
-                        if (site == Site.EBAY && stage == Stage.ON_SALE) { c.activeNew += k; c.activeN++ }
+                        if (site == Site.EBAY && stage == Stage.ON_SALE) { c.activeNew += k; c.activeN++; if (it.newListing) c.newSeen++ }
                         if (site == Site.EBAY) {
                             if (it.id.isEmpty()) c.noId++
                             if (it.loc.isEmpty()) c.noLoc++
@@ -1128,13 +1233,30 @@ object Collector {
                 }
                 // v1.2.5 1件も取れなかった時は画面の文字数を出す（アプリの画面の形が違う時に「戻る」長押しで確かめる目安）
                 if (pr.items.isEmpty()) CollectState.log("取れず 文字${rr.nodes.size} 見える${visibleCount(rr)} カード${pr.cards} 窓${rr.windows.size}")
+                // v1.2.34 eBay：取り出せなかった理由をはっきり出す（黙って0件にしない）
+                if (site == Site.EBAY && pr.items.isEmpty()) {
+                    val links = itmLinks(rr)
+                    CollectState.log("eBay 商品を取り出せず：${when {
+                        links == 0 -> "画面の裏の文字に商品ページへのリンク（ebay.com/itm/）が無い"
+                        pr.missed.isNotEmpty() -> "商品ページへのリンク${links}個はあるが、値段か商品名が読めない（未取出${pr.missed.size}件）"
+                        else -> "商品ページへのリンク${links}個はあるが、値段の文字が見つからない"
+                    }}")
+                }
                 // v1.2.4 売り切れの読み取り漏れを確かめる用：画面の中の「売り切れ」表示の数と、売り切れの印を付けた数
                 CollectState.log("売り切れ表示${pr.soldShown}(カード外${pr.soldOutside}) 売切取出$sold")
                 pr.soldMissed.take(3).forEach { CollectState.log("売り切れ漏れ ${it.take(160)}") }
                 svc.setCollectCount(CollectState.count())
 
+                if (site == Site.EBAY && c.catLimit > 0 && c.activeN >= c.catLimit) {
+                    CollectState.log("eBay この分類は${c.catLimit}件で打ち切った（新着はまだある）")
+                    reason = "件数上限"; return@run
+                }
+                if (noAgeStop) {
+                    CollectState.log("eBay 出品からの時間（「○分前に出品」等）が読めない商品が20件続いたので、この分類は終える（新着か分からないため集めない）")
+                    reason = "出品時刻なし"; return@run
+                }
                 if (reachedPrev) {
-                    CollectState.log("前回分に到達（境目より古い物・前に集めた商品が${KNOWN_STOP}件続いた）")
+                    CollectState.log("${if (site == Site.EBAY) "24時間より古い物" else "境目より古い物"}が${KNOWN_STOP}件続いた${if (round == 1) "（最初の画面で終わったのでスクロールはしていない）" else ""}")
                     reason = "前回分に到達"
                     return@run
                 }
@@ -1177,11 +1299,14 @@ object Collector {
                         if (stopReq) { reason = "止める"; break }
                     }
                     val before = sig(rr)
+                    val beforeTops = if (site == Site.EBAY) itmTops(rr) else emptyMap()
                     val beforeN = rr.nodes.size
                     var moved = false
                     for (t in 0 until MOVES.size) {
                         if (stopReq) break
                         val i = (preferred + t) % MOVES.size
+                        // v1.2.36 eBay は指でなぞるスワイプだけ（裏の操作の「次へスクロール」は画面が動かない事があるため使わない）
+                        if (site == Site.EBAY && i % 2 == 1) continue
                         val ev0 = svc.scrolledEvents
                         val accepted = doMove(svc, i)
                         val waitStart = System.currentTimeMillis()
@@ -1192,12 +1317,17 @@ object Collector {
                             sleepUnlessStopped(rl(300, 650))
                             after = svc.readNodes(READ_MAX_NODES)
                             fresh = unseen(after, site, closed, seen)
-                            changed = sig(after) != before
-                        } while (!stopReq && fresh == 0 && System.currentTimeMillis() - waitStart < WAIT_NEW_MAX_MS)
+                            // v1.2.36 eBay：画面の商品の位置が実際に動いた時だけ「動いた」（裏の文字の変化では判定しない）
+                            changed = if (site == Site.EBAY) screenShift(beforeTops, itmTops(after)) > 0 else sig(after) != before
+                        } while (!stopReq && (if (site == Site.EBAY) !changed else fresh == 0) && System.currentTimeMillis() - waitStart < WAIT_NEW_MAX_MS)
                         val waited = System.currentTimeMillis() - waitStart
                         val ev = svc.scrolledEvents - ev0
                         rr = after
-                        if (changed || fresh > 0) {
+                        if (site == Site.EBAY && changed) {
+                            val tops = itmTops(after)
+                            CollectState.log("eBay 画面が動いた ${screenShift(beforeTops, tops)}px 見えている商品 ${beforeTops.size}→${tops.size}件 新しく見えた商品 ${(tops.keys - beforeTops.keys).size}件")
+                        }
+                        if (if (site == Site.EBAY) changed else (changed || fresh > 0)) {
                             pace.forwardDone()
                             forwardSincePeek++
                             CollectState.log("${if (i % 2 == 0) lastSwipeDesc else "下 " + MOVES[i]} 間隔${pace.lastGap}ms 動いた 文字$beforeN→${after.nodes.size} 新しい商品$fresh 待ち${waited}ms 通知$ev")
@@ -1211,6 +1341,7 @@ object Collector {
                     if (stopReq) { reason = "止める"; break }
                     if (moved) continue
                     stuck = true
+                    if (site == Site.EBAY) CollectState.log("eBay 画面が動かない（スワイプしても画面の商品の位置が変わらなかった。見えている商品 ${beforeTops.size}件）。ページの一番下なら次のページへ、それも無ければ止める")
                 }
 
                 // 次のページへ（前のページで1件も増えなかった時は進まない）
@@ -1288,10 +1419,14 @@ object Collector {
         r == "ログイン画面" -> "ログイン画面が出た（ログインはしない。出た時の URL と場所はログ）"
         r == "分類ページ" -> "eBay が分類ページ（/b/）へ飛んだ（最終表示URLはログ）"
         r == "URL確認できず" -> "eBay のアドレス欄を読めず、検索結果の形か確かめられなかった"
+        r == "出品時刻なし" -> "出品からの時間（「○分前に出品」等）が読めなかった"
+        r == "件数上限" -> "${MEASURE_LIMIT}件で打ち切った（新着はまだある）"
         r == "通信なし" -> "ネットにつながっていない画面が出た（出た文字はログ）"
+        r == "最上位カテゴリ" -> "「最上位カテゴリを見ることはできません」と出た（上の分類のままでは集められない）"
+        r == "窓を閉じられず" -> "お届け先の確認の窓を閉じられなかった（郵便番号は入れない）"
         r == "売れた物は開かない" -> "売れた物は開かなかった（続けてログイン画面が出たため）"
         r == "日本に絞れず" -> "日本から出品の物に絞れているか確かめられなかった"
-        r.startsWith("前回分") -> "前回集めた境目まで来た"
+        r.startsWith("前回分") -> "24時間より古い物が続けて出た"
         r == "上限" -> "上限（${MAX_ROUNDS}回または3時間）"
         r.isEmpty() -> "不明"
         else -> r
@@ -1339,8 +1474,8 @@ object Collector {
 
     private fun save(c: Context) {
         val text = CollectState.tsv()
-        if (text.isEmpty()) { CollectState.log("保存 0件のため保存なし"); return }
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(CollectState.startedAt))
+        if (text.isEmpty()) { CollectState.log("保存 0件のため保存なし"); return }
         writeDownload(c, "collect_$stamp.tsv", text, true)
         // v1.2.23 eBay のまとめ（分類ごと・よく売れている物と値段）。データ蔵に渡す用
         val sum = try { CollectState.ebaySummary() } catch (_: Throwable) { "" }

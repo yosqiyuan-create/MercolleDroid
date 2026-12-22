@@ -78,7 +78,9 @@ class Item(val name: String, val price: Int, val mark: String, val site: String 
            /** v1.2.20 eBay：商品の所在地（「from Japan」等。無ければ空） */
            val loc: String = "",
            /** v1.2.24 eBay：「New Listing」（新しく出た物）の印 */
-           val newListing: Boolean = false) {
+           val newListing: Boolean = false,
+           /** v1.2.34 eBay：出品からの分数（「5分前に出品」→5、「3時間前に出品」→180、「2日前に出品」→2880）。読めなければ -1 */
+           val ageMin: Int = -1) {
     /**
      * 同じ物の目印。v1.2.20 eBay は商品IDだけ（売れた日が違っても同じ商品IDは同じ物）。
      * 商品IDが読めない時だけ 商品名＋金額＋売れた日
