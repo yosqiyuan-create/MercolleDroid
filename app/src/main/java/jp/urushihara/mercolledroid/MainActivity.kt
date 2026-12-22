@@ -67,6 +67,9 @@ class MainActivity : Activity() {
     private lateinit var collectLogScroll: ScrollView
     private var collectShownVersion = -1
     private lateinit var logBox: LinearLayout
+    /** v1.2.37 「ログを表示」ボタン（ログがある時だけ出す） */
+    private lateinit var logBtn: Button
+    private var logAutoShown: String? = null
     private var collectErrorShown: String? = null
 
     private var pendingStart = false
@@ -240,6 +243,10 @@ class MainActivity : Activity() {
             }
         }
         bar.addView(statusView)
+        logBtn = smallButton("ログを表示").apply {
+            setOnClickListener { if (CollectState.logHidden) CollectState.showLog() else CollectState.hideLog(); render() }
+        }
+        bar.addView(logBtn)
         startBtn = barButton("撮影開始", Color.rgb(198, 40, 40)).apply { setOnClickListener { onStartPressed() } }
         bar.addView(startBtn)
         stopBtn = barButton("止める", Color.rgb(97, 97, 97)).apply {
@@ -391,11 +398,12 @@ class MainActivity : Activity() {
         collectLogScroll = ScrollView(this).apply { addView(collectLog) }
         logBox.addView(collectLogScroll,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (resources.displayMetrics.heightPixels * 0.22f).toInt()))
-        root.addView(logBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         // メルコレ
         web = WebView(this)
         root.addView(web, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        // v1.2.37 ログは一番上に出さず、一番下に（普段は隠す。「ログを表示」で出す）
+        root.addView(logBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         // Android 15 以降は画面の端まで描く決まりなので、時計の帯・ナビゲーションバー・キーボードの分を空ける
         if (Build.VERSION.SDK_INT >= 35) {
@@ -456,7 +464,12 @@ class MainActivity : Activity() {
         collectBox.visibility = if (showResult) View.VISIBLE else View.GONE
         // 結果画面を出している間はメルコレを隠す（「閉じる」で戻る）
         web.visibility = if (showResult) View.GONE else View.VISIBLE
+        // v1.2.37 エラーの時はログを自動で出す
+        val errKey = if (cs.errorText != null || cs.reason.contains("エラー") || cs.reason.contains("確認画面") || cs.reason.contains("中断")) "${cs.startedAt}\t${cs.reason}\t${cs.errorText ?: ""}" else null
+        if (errKey != null && errKey != logAutoShown) { logAutoShown = errKey; if (cs.logHidden) cs.showLog() }
         logBox.visibility = if (cs.hasLog() && !cs.logHidden) View.VISIBLE else View.GONE
+        logBtn.visibility = if (cs.hasLog()) View.VISIBLE else View.GONE
+        logBtn.text = if (cs.logHidden) "ログを表示" else "ログを隠す"
         startBtn.isEnabled = !Collector.running
         // 収集のエラーは全文をエラー欄に（コピーできる）
         cs.errorText?.let { if (it != collectErrorShown) { collectErrorShown = it; shownError = it; errorBox.visibility = View.VISIBLE; errorText.text = it } }

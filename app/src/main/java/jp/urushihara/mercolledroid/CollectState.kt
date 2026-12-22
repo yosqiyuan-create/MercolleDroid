@@ -63,6 +63,7 @@ object CollectState {
 
     fun closeResult() { resultClosed = true; writeState(); changed() }
     fun hideLog() { logHidden = true; writeState(); changed() }
+    fun showLog() { logHidden = false; writeState(); changed() }
 
     /** 表示を作り直すかどうかの目印（増えたら変わった） */
     @Volatile var version = 0
@@ -146,6 +147,7 @@ object CollectState {
             }
             f("log.txt")?.takeIf { it.exists() }?.readLines()?.let { log += it }
             val wasRunning = o.optString("phase") == Phase.RUNNING.name
+            // v1.2.37 途中で止まった時はエラー扱いなのでログを出す
             if (wasRunning) { resultClosed = false; logHidden = false }
             phase = Phase.DONE
             changed()
@@ -170,7 +172,8 @@ object CollectState {
         reason = ""
         errorText = null
         resultClosed = false
-        logHidden = false
+        // v1.2.37 普段はログを出さない（「ログを表示」で出す。エラーの時は自動で出す）
+        logHidden = true
         startedAt = System.currentTimeMillis()
         endedAt = 0
         phase = Phase.RUNNING

@@ -617,13 +617,13 @@ object Collector {
                 val ra = ebayOpenPhase(svc, c, cat.first, Stage.ON_SALE, "")
                 c.catLimit = 0
                 val ms = System.currentTimeMillis() - t0
-                val line = "${c.cat}\t全体${c.totalText.ifEmpty { "不明" }}\t読めた${c.readN}件\t新着を集めた${c.activeN}件\t${fmtMin(ms)}\t${reasonLabel(ra)}"
+                val line = "${c.cat}\t全体${c.totalText.ifEmpty { "不明" }}\t読めた${c.readN}件\t新着を集めた${c.activeN}件\t${fmtMin(ms)}\t${ebayEndLabel(ra)}"
                 CollectState.log("測った ${c.cat} 全体の件数 ${c.totalText.ifEmpty { "不明（画面に件数の表示なし）" }}")
                 CollectState.log("測った ${c.cat} 読めた商品 ${c.readN}件（うち24時間より古い物 ${c.outside}件・日本以外 ${c.foreign}件）")
                 CollectState.log("測った ${c.cat} 集めた件数（新着） ${c.activeN}件")
                 CollectState.log("測った ${c.cat} 古くて集めなかった件数（24時間より古い物） ${c.outside}件・出品からの時間が読めず集めなかった件数 ${c.noAge}件")
                 CollectState.log("測った ${c.cat} かかった時間 ${fmtMin(ms)}")
-                CollectState.log("測った ${c.cat} 終わった理由 ${reasonLabel(ra)}")
+                CollectState.log("測った ${c.cat} 終わった理由 ${ebayEndLabel(ra)}")
                 results += line
                 if (ra.startsWith("前回分") || ra.startsWith("最後") || ra == "件数上限") { totalMs += ms; totalNew += c.activeN; measured++ }
                 if (ebayFatal(ra)) return ra
@@ -657,6 +657,14 @@ object Collector {
     /** v1.2.32 測る代表の下の分類（Collectibles > Advertising は確かめ済みなので最初） */
     private val MEASURE_CATS = listOf("34", "2536", "246", "139973", "69323", "260324")
     private const val MEASURE_LIMIT = 100
+    /** v1.2.37 eBay の分類が終わった理由（100件／古い物が続いた／新しい商品が出ない 等） */
+    private fun ebayEndLabel(r: String): String = when {
+        r == "件数上限" -> "100件で打ち切り"
+        r.startsWith("前回分") -> "24時間より古い物が${KNOWN_STOP}件続いた"
+        r.startsWith("最後(新規なし") -> "スクロールしても新しい商品が出ない状態が続いた"
+        r == "スクロール不可" -> "画面が動かない"
+        else -> reasonLabel(r)
+    }
     private fun fmtMin(ms: Long): String { val s = ms / 1000; return if (s >= 3600) "${s / 3600}時間${s % 3600 / 60}分${s % 60}秒" else "${s / 60}分${s % 60}秒" }
 
     /** v1.2.30 下の分類をどこまで回ったか（files/ebay/next.txt。次はこの番号から） */
@@ -968,7 +976,9 @@ object Collector {
                 sleepUnlessStopped(500)
                 if (peekCount(svc, c) >= 1) {
                     // v1.2.22 開く前に見えていた商品がまた見えていれば、元の場所に戻れている
-                    val nowKeys = CollectParser.parse(svc.readNodes(READ_MAX_NODES).nodes, c.site, c.closed).items.map { it.key }.toSet()
+                    // v1.2.37 eBay は画面に見えている商品で比べる（裏の文字にはページの全部の商品があるため）
+                    val rrNow = svc.readNodes(READ_MAX_NODES)
+                    val nowKeys = CollectParser.parse(if (c.site == Site.EBAY) onScreen(rrNow).nodes else rrNow.nodes, c.site, c.closed).items.map { it.key }.toSet()
                     peekRestored = nowKeys.any { it in peekBefore }
                     if (!peekRestored) CollectState.log("商品から戻った位置が開く前と違う（集めた所まで下へ進んで続ける）")
                     CollectState.log("商品を開いた 見た${look / 1000}秒「$kName」 $tap${if (moves.isEmpty()) "" else " 商品ページで " + moves.joinToString("、")}${if (attempt > 0) " (戻る2回)" else ""}")
@@ -1011,6 +1021,8 @@ object Collector {
             // v1.2.34 eBay：出品からの時間が読めない商品が続いた数
             var noAgeRun = 0
             var noAgeStop = false
+            // v1.2.37 画面が実際に動いたスクロールの回数
+            var scrolls = 0
             var preferred = 0
             val t0 = System.currentTimeMillis()
             var rr = svc.readNodes(READ_MAX_NODES)
@@ -1216,6 +1228,8 @@ object Collector {
                     "読み$round${if (stage != Stage.ONE) "(${stage.label})" else ""} 文字${rr.nodes.size} 見える${visibleCount(rr)} カード${pr.cards} 取出${pr.items.size}" +
                         "(販売中$normal 売切$sold オク$auc) 未取出${pr.missed.size} 新規$nNew 重複$nDup 除外$nEx 計${CollectState.count()}"
                 )
+                // v1.2.37 スクロールごとに 回数・新しく集めた件数・合計
+                CollectState.log("スクロール${scrolls}回目 新しく集めた${nNew}件 合計${CollectState.count()}件")
                 pr.missed.take(3).forEach { CollectState.log("未取出 ${it.take(160)}") }
                 // v1.2.6 取れなかった1つ目は、後ろの方の文字を文字コードでも出す（目に見えない文字や変わった ￥ を確かめる用）
                 pr.missed.firstOrNull()?.let { m -> CollectState.log("未取出の文字コード " + m.takeLast(14).map { "%04X".format(it.code) }.joinToString(" ")) }
@@ -1284,6 +1298,10 @@ object Collector {
                     // v1.2.16 たまに商品を開いて少し見て戻る
                     val pk = maybePeek(svc, c, pr)
                     if (pk != null && pk.isNotEmpty()) { reason = pk; return@run }
+                    if (pk != null && site == Site.EBAY && !peekRestored) {
+                        CollectState.log("eBay 商品から一覧に戻ったが、開く前の位置に戻れなかった（開く前に見えていた商品が画面に無い）。止める")
+                        reason = "一覧に戻れず"; return@run
+                    }
                     if (pk != null) {
                         prev = HashMap()
                         // v1.2.22 元の場所に戻れていれば少しだけ、ページの上に戻っていたら集めた所まで下へ進む間は「新規なし」に数えない
@@ -1334,6 +1352,12 @@ object Collector {
                             preferred = i
                             moved = true
                             everMoved = true
+                            scrolls++
+                            // v1.2.37 eBay：新しく出た商品の読み込みを待ってから読み直す（毎回違う時間）
+                            if (site == Site.EBAY) {
+                                sleepUnlessStopped(rl(700, 1900))
+                                rr = svc.readNodes(READ_MAX_NODES)
+                            }
                             break
                         }
                         CollectState.log("${if (i % 2 == 0) lastSwipeDesc else "下 " + MOVES[i]} 動かず${if (accepted) "" else "(受け付けず)"} 文字$beforeN→${after.nodes.size} 新しい商品0 待ち${waited}ms 通知$ev")
@@ -1341,12 +1365,13 @@ object Collector {
                     if (stopReq) { reason = "止める"; break }
                     if (moved) continue
                     stuck = true
-                    if (site == Site.EBAY) CollectState.log("eBay 画面が動かない（スワイプしても画面の商品の位置が変わらなかった。見えている商品 ${beforeTops.size}件）。ページの一番下なら次のページへ、それも無ければ止める")
+                    if (site == Site.EBAY) CollectState.log("eBay 画面が動かない（スワイプしても画面の商品の位置が変わらなかった。見えている商品 ${beforeTops.size}件）。画面に「次のページ」が見えていれば次のページへ、無ければ止める")
                 }
 
                 // 次のページへ（前のページで1件も増えなかった時は進まない）
                 if (site.paged && page < c.maxPages && !(page > 1 && newSincePage == 0)) {
-                    val next = findNext(rr.nodes)
+                    // v1.2.37 eBay は画面に見えている「次のページ」だけ（ページの一番下まで来た時だけ進む）
+                    val next = findNext(if (site == Site.EBAY) onScreen(rr).nodes else rr.nodes)
                     val pageUrl = if (next == null) ShopSites.pageUrl(site, c.curUrl, page + 1) else null
                     if (next == null && pageUrl != null) {
                         // v1.2.17 「次へ」が見つからないお店のサイトは、ページ番号の付いた URL を同じ Chrome で開く
@@ -1419,6 +1444,7 @@ object Collector {
         r == "ログイン画面" -> "ログイン画面が出た（ログインはしない。出た時の URL と場所はログ）"
         r == "分類ページ" -> "eBay が分類ページ（/b/）へ飛んだ（最終表示URLはログ）"
         r == "URL確認できず" -> "eBay のアドレス欄を読めず、検索結果の形か確かめられなかった"
+        r == "一覧に戻れず" -> "商品を開いた後、一覧の元の位置に戻れなかった"
         r == "出品時刻なし" -> "出品からの時間（「○分前に出品」等）が読めなかった"
         r == "件数上限" -> "${MEASURE_LIMIT}件で打ち切った（新着はまだある）"
         r == "通信なし" -> "ネットにつながっていない画面が出た（出た文字はログ）"
